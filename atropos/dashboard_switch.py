@@ -11,6 +11,9 @@ a side (A), and skipping a side's next signal after a stop-out there (B).
 Rows use the tab's btc_atro schema, with net scaled to 10000 USDT of BTC per
 trade.
 
+Each status row carries mtm_mdd, the drawdown with open positions valued at
+every candle close, which the page uses to star the best rule of each group.
+
 The plain presets (every signal its own trade) go to btc_atro.json, the
 dataset the tab started with, and the rest to btc_atro_sw.json. Rules whose
 preset is in PCT_PRESETS set their distances in basis points of the entry
@@ -149,9 +152,18 @@ def main():
             rows += rs
             st = {"rule": rule, "label": label, "text": text, "signals": len(trades),
                   "first_signal": first, "asof": asof}
+            import compare
+            pos = compare.positions(ts, params, policy, **opts)
             if policy != "independent":
-                import compare
-                st["max_open"] = compare.max_open(compare.positions(ts, params, policy, **opts))
+                st["max_open"] = compare.max_open(pos)
+            # drawdown with open positions valued at every close: the page stars the
+            # rule with the best net / mtm_mdd in each group
+            eq = compare.equity(pos, len(times))[ts[0].i:] if ts else [0.0]
+            peak = max_dd = 0.0
+            for v in eq:
+                peak = max(peak, v)
+                max_dd = max(max_dd, peak - v)
+            st["mtm_mdd"] = round(-max_dd, 2)
             status.append(st)
             print(f"{rule}: {len(trades)} signals -> {len(rs)} trades, "
                   f"net {sum(r['net'] for r in rs):.2f} USDT at {NOTIONAL} USDT each")
