@@ -1,5 +1,8 @@
 """Turn the server's Atropos log into BTC signal files for the backtest.
 
+Only alerts on --timeframe (5m) candles are kept; an alert that names another
+candle ('BTC 1') is left out, one that names none (screener) is kept.
+
 monitor.py on the bot server appends every Atropos alert (Telegram and Zetro
 webhook alike) to /opt/pantera_gate_bot/atropos_signals.jsonl, one JSON object
 per line with msg_time, text, source and pairs (or parsed.pairs) such as
@@ -24,6 +27,12 @@ from datetime import datetime
 from telegram_collector import HERE, KST, candle_time
 
 SIDES = {"long": "long", "롱": "long", "buy": "long", "short": "short", "숏": "short", "sell": "short"}
+
+
+def timeframe(text):
+    """Candle minutes an alert names, as in '아트로포스 롱 · BTC 5 · 72337.4'; None when it names none."""
+    m = re.search(r"BTC\s+(\d+)\s*·", text or "")
+    return int(m.group(1)) if m else None
 
 
 def btc_side(row):
@@ -54,6 +63,8 @@ def main():
     ap.add_argument("--merge-min", type=int, default=10,
                     help="same-side messages this close together are one signal")
     ap.add_argument("--fixes", default=os.path.join(HERE, "signal_fixes.csv"))
+    ap.add_argument("--timeframe", type=int, default=5,
+                    help="keep alerts on this candle (alerts naming another one, e.g. BTC 1, are left out)")
     a = ap.parse_args()
 
     fixes = {}
@@ -69,7 +80,7 @@ def main():
                 continue
             row = json.loads(line)
             side = btc_side(row)
-            if not side:
+            if not side or timeframe(row.get("text")) not in (None, a.timeframe):
                 continue
             raw.append(line.rstrip("\n"))
             sigs.append((msg_dt(row, KST), side, row.get("source", "telegram"),
