@@ -45,6 +45,8 @@ PCT_EXITS = "TP +3.2% 에서 20% 익절 · Trail 나머지 80% +4.2% 부터 최�
 PCT_PRESETS = {
     "pct_mid": (260, 320, 0.2, "trail", 420, 80),
     "pct_aggr": (360, 320, 0.2, "trail", 420, 80),
+    # no fixed target: trail from +2.0% at 1.7% behind the best price (winrate_grid.py)
+    "pct_trail5": (500, 10000, 0.0, "trail", 200, 170),
 }
 # rule id: (preset, policy, label, text); the page names safe/aggr itself
 BASE_RULES = {
@@ -75,6 +77,9 @@ RULES = {
                          f"10000 USDT · SL −2.6% · {PCT_EXITS} · {PYRAMID_TEXT} · {REST_TEXT}", REST),
     "pct_aggr_pyr_rest": ("pct_aggr", "pyramid", "% 공격형 + 스위칭 + 추가진입 + 손절후쉬기",
                           f"10000 USDT · SL −3.6% · {PCT_EXITS} · {PYRAMID_TEXT} · {REST_TEXT}", REST),
+    "pct_trail5_switch": ("pct_trail5", "switch", "% 트레일 익절 + 스위칭 + 단일진입",
+                          f"10000 USDT · SL −5.0% · 고정 TP 없음 · Trail +2.0% 부터 최고가 −1.7% "
+                          f"(최소 +0.3% 확보) · {SWITCH_TEXT}"),
     "pct_aggr_pyr_cap_rest": ("pct_aggr", "pyramid", "% 공격형 + 스위칭 + 추가진입 + 최대2개 + 손절후쉬기",
                               f"10000 USDT · SL −3.6% · {PCT_EXITS} · {PYRAMID_TEXT} · {CAP_TEXT} · {REST_TEXT}",
                               {"max_same": 2, "rest_after_stop": True}),
@@ -100,7 +105,9 @@ def rows_for(rule, params, policy, trades, times, max_bars, opts):
             else:
                 result, closed, exit_bar = ("TP1 + 7일 만료" if tp1_hit else "7일 만료"), True, tr.n - 1
         else:
-            result, closed, exit_bar = ("TP1 + 트레일" if tp1_hit else "손절"), True, end
+            stopped = any(q and abs(p + params[0]) < 1e-6 for q, _, p, _ in legs)
+            result = "TP1 + 트레일" if tp1_hit else "손절" if stopped else "트레일 익절"
+            closed, exit_bar = True, end
         price = getattr(tr, "price", tr.entry)  # percent trades are rescaled to entry 10000
         net = sum(grid.leg(tr, q, p, r) for q, _, p, r in legs if q) / grid.QTY * NOTIONAL / tr.entry
         out.append({
