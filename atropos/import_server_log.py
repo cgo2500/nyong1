@@ -30,9 +30,21 @@ SIDES = {"long": "long", "롱": "long", "buy": "long", "short": "short", "숏": 
 
 
 def timeframe(text):
-    """Candle minutes an alert names, as in '아트로포스 롱 · BTC 5 · 72337.4'; None when it names none."""
-    m = re.search(r"BTC\s+(\d+)\s*·", text or "")
-    return int(m.group(1)) if m else None
+    """Candle minutes an alert names; None when it names none (screener).
+
+    '아트로포스 롱 · BTC 5 · 72337.4' (older single alerts) or
+    '지표 · BTC · 아트로포스 5분 · 숏 별 신호 … · 5분봉' (single alerts since December).
+    """
+    for pat in (r"BTC\s+(\d+)\s*·", r"아트로포스\s*(\d+)\s*분", r"(\d+)\s*분봉"):
+        m = re.search(pat, text or "")
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def other_indicator(text):
+    """A '지표 · BTC · …' alert that is not Atropos (빔, 다이아 …)."""
+    return "지표" in (text or "") and "아트로포스" not in text
 
 
 def btc_side(row):
@@ -43,8 +55,13 @@ def btc_side(row):
 
 
 def signal_price(text):
-    """Price Zetro quotes in the alert, e.g. '아트로포스 롱 · BTC 5 · 78947.6'."""
-    m = re.search(r"BTC\s*\d+\s*·\s*([\d.,]+)", text or "")
+    """Price Zetro quotes in a single alert: '… · BTC 5 · 78947.6' or '지금 47,047.3'.
+
+    Screener alerts list several coins, so their price is left out.
+    """
+    if "스크리너" in (text or ""):
+        return ""
+    m = re.search(r"BTC\s*\d+\s*·\s*([\d.,]+)", text or "") or re.search(r"지금\s*([\d.,]+)", text or "")
     return m.group(1).replace(",", "") if m else ""
 
 
@@ -80,7 +97,8 @@ def main():
                 continue
             row = json.loads(line)
             side = btc_side(row)
-            if not side or timeframe(row.get("text")) not in (None, a.timeframe):
+            text = row.get("text")
+            if not side or other_indicator(text) or timeframe(text) not in (None, a.timeframe):
                 continue
             raw.append(line.rstrip("\n"))
             sigs.append((msg_dt(row, KST), side, row.get("source", "telegram"),
