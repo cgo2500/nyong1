@@ -17,7 +17,12 @@
       "mcp__claude-artifacts__db_str_replace",
       "mcp__claude-artifacts__edit_version",
       "mcp__claude-artifacts__publish_files",
-      "mcp__claude-artifacts__publish_version"
+      "mcp__claude-artifacts__publish_version",
+      "mcp__claude-code-remote__get_session",
+      "mcp__claude-code-remote__list_sessions",
+      "mcp__claude-code-remote__list_events",
+      "mcp__claude-code-remote__get_event",
+      "mcp__claude-code-remote__send_message"
     ]
   }
 }
