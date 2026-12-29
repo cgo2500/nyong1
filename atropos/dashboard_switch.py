@@ -167,6 +167,12 @@ def main():
             status.append(st)
             print(f"{rule}: {len(trades)} signals -> {len(rs)} trades, "
                   f"net {sum(r['net'] for r in rs):.2f} USDT at {NOTIONAL} USDT each")
+        if rules is RULES:
+            # long / short as separate strategies (split_grid.py)
+            import split_grid
+            ls_rows, ls_status = split_grid.dashboard(load_signals(a.signals, 9), candles, times, kst, asof)
+            rows += ls_rows
+            status += ls_status
         for name, data in ((rows_name, rows), (status_name, status)):
             with open(os.path.join(a.out_dir, name), "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False)

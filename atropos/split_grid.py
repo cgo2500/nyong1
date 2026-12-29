@@ -180,6 +180,83 @@ def describe(p):
     return s + f" max{mx}" + (" 스위칭" if sw else "")
 
 
+# Picks: among settings that made money both before and after --fit-until,
+# the best net over mark-to-market drawdown for each entry / take-profit combination.
+PICKS = {
+    "long": {
+        "즉시 / 고정": (1200, 800, "fixed", 2500, None, None, None, 1, False),
+        "즉시 / 트레일": (1200, 800, "trail", 0, 1500, 1000, None, 2, False),
+        "분할 / 고정": (1200, 800, "fixed", 2500, None, None, 100, 1, False),
+        "분할 / 트레일": (1200, 800, "trail", 0, 1500, 1000, 100, 2, False),
+    },
+    "short": {
+        "즉시 / 고정": (2000, 1200, "fixed", 3000, None, None, None, 2, True),
+        "즉시 / 트레일": (2000, None, "trail", 0, 1500, 1500, None, 2, True),
+        "분할 / 고정": (2000, 1200, "fixed", 3000, None, None, 100, 2, True),
+        "분할 / 트레일": (2000, None, "trail", 0, 1500, 1500, 100, 2, True),
+    },
+}
+
+
+# recommended pair for the dashboard: long split + trail, short market + trail
+DASH = {"long": PICKS["long"]["분할 / 트레일"], "short": PICKS["short"]["즉시 / 트레일"]}
+KIND_LABEL = {"SL": "손절", "BE": "본절", "TR": "트레일 익절", "TP": "익절", "OPP": "반대 신호 청산",
+              "EXP": "7일 만료", "OPEN": "보유 중"}
+DASH_TEXT = {
+    "ls_long": "롱 신호만 · 10000 USDT 중 절반 시장가, 절반 신호가 −100 지정가(포지션이 끝날 때까지 대기) · "
+               "SL −1,200 · +800 가면 손절을 진입가(수수료 포함)로 · Trail +1,500 부터 최고가 −1,000 · "
+               "최대 2개 · 숏 신호가 와도 유지",
+    "ls_short": "숏 신호만 · 10000 USDT 시장가 · SL −2,000 · Trail +1,500 부터 최저가 −1,500 · "
+                "최대 2개 · 롱 신호가 오면 청산",
+    "ls_both": "롱 전략과 숏 전략을 함께 운용 · 롱과 숏을 동시에 들 수 있어 양방향(헤지) 모드 필요",
+}
+DASH_LABEL = {"ls_long": "롱 전용 (분할 + 트레일)", "ls_short": "숏 전용 (즉시 + 트레일)", "ls_both": "롱 + 숏 합계"}
+
+
+def build_trades(sigs, candles, times):
+    idx = {t: i for i, t in enumerate(times)}
+    O, H, L, C = (np.array([candles[t][j] for t in times]) for j in range(4))
+    sigs = [s for s in sigs if s["ts"] in idx]
+    out = []
+    for n, s in enumerate(sigs):
+        i = idx[s["ts"]]
+        opp = next((idx[x["ts"]] for x in sigs[n + 1:] if x["side"] != s["side"]), None)
+        out.append(Trade(s, i, C[i], H, L, O, C, opp))
+    return out
+
+
+def dashboard(sigs, candles, times, kst, asof):
+    """(rows, status) for the tab's btc_atro_sw schema: rules ls_long, ls_short, ls_both."""
+    trades = build_trades(sigs, candles, times)
+    taken = {side: run_side([t for t in trades if t.side == side], DASH[side]) for side in DASH}
+    groups = {"ls_long": taken["long"], "ls_short": taken["short"],
+              "ls_both": sorted(taken["long"] + taken["short"], key=lambda x: x[0].i)}
+    rows, status = [], []
+    first = trades[0].label.replace(" ", "T") if trades else ""
+    for rule, tk in groups.items():
+        for t, (k, p, fee, kind), net, filled in tk:
+            res = KIND_LABEL[kind] + (" · 절반만 체결" if filled < 1 else "")
+            rows.append({
+                "rule": rule, "trade_id": f"{rule}_{t.label}_{t.side}",
+                "signal_at": t.label.replace(" ", "T"), "side": t.side, "entry": float(t.entry),
+                "result": res, "closed": kind != "OPEN",
+                "exit_at": kst(times[t.i + 1 + k]) if kind != "OPEN" else "",
+                "net": round(float(net), 2), "net_1btc": round(float(net) * t.entry / NOTIONAL, 2),
+            })
+        eq = mtm(tk, len(times))[trades[0].i:] if trades else np.zeros(1)
+        ev = sorted([(t.i, 1) for t, *_ in tk] + [(t.i + 1 + ex[0], -1) for t, ex, *_ in tk])
+        cur = peak = 0
+        for _, d in ev:
+            cur += d
+            peak = max(peak, cur)
+        sides = {"ls_long": ("long",), "ls_short": ("short",)}.get(rule, ("long", "short"))
+        status.append({"rule": rule, "label": DASH_LABEL[rule], "text": DASH_TEXT[rule],
+                       "signals": sum(t.side in sides for t in trades), "first_signal": first,
+                       "asof": asof, "max_open": peak,
+                       "mtm_mdd": round(-float(np.max(np.maximum.accumulate(eq) - eq)), 2)})
+    return rows, status
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--candles", required=True)
@@ -233,21 +310,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-
-# Picks: among settings that made money both before and after --fit-until,
-# the best net over mark-to-market drawdown for each entry / take-profit combination.
-PICKS = {
-    "long": {
-        "즉시 / 고정": (1200, 800, "fixed", 2500, None, None, None, 1, False),
-        "즉시 / 트레일": (1200, 800, "trail", 0, 1500, 1000, None, 2, False),
-        "분할 / 고정": (1200, 800, "fixed", 2500, None, None, 100, 1, False),
-        "분할 / 트레일": (1200, 800, "trail", 0, 1500, 1000, 100, 2, False),
-    },
-    "short": {
-        "즉시 / 고정": (2000, 1200, "fixed", 3000, None, None, None, 2, True),
-        "즉시 / 트레일": (2000, None, "trail", 0, 1500, 1500, None, 2, True),
-        "분할 / 고정": (2000, 1200, "fixed", 3000, None, None, 100, 2, True),
-        "분할 / 트레일": (2000, None, "trail", 0, 1500, 1500, 100, 2, True),
-    },
-}
