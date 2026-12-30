@@ -377,6 +377,17 @@ class BotTest(unittest.TestCase):
         self.assertIn("오늘 +$1.60", s)
         self.assertIn("BTC -$1.40 (미실현 -$3.00)", s)
 
+    def test_total_pnl_adds_fee_rebate(self):
+        self.b.rebate = D("0.75")
+        self.g.fill("long", 40, 100000, "app")
+        self.g.fill("long", -40, 101000, "app")         # +4.00, 수수료 0.20 중 0.15 페이백
+        s = self.text("/pnl")
+        self.assertIn("<b>+$3.95</b>", s)
+        self.assertIn("실현 +$3.95 · 미실현 +$0.00", s)
+        self.assertIn("오늘 +$3.95", s)
+        self.assertIn("BTC +$3.95", s)
+        self.assertIn("수수료 $0.20를 빼고 페이백 75%($0.15)를 더한 값", s)
+
     def test_pnl_periods_and_overclose(self):
         self.g.fill("long", 40, 100000, "app")
         self.g.fill("long", 60, 100000, "t-x")

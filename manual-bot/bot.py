@@ -92,9 +92,10 @@ class Telegram:
 
 
 class Bot:
-    def __init__(self, gate, tg, ledger, user_id, live=False, history_days=7):
+    def __init__(self, gate, tg, ledger, user_id, live=False, history_days=7, rebate_pct=0):
         self.gate, self.tg, self.led = gate, tg, ledger
         self.uid, self.live, self.history = user_id, live, history_days
+        self.rebate = Decimal(rebate_pct) / 100  # 낸 수수료 중 페이백으로 돌려받는 비율
         self.confirms = {}   # token -> (만료, 함수)
         self.awaiting = None  # 입력을 기다리는 (contract, side, 만료). contract 가 None 이면 장부 수정
         self.warned = set()
@@ -284,9 +285,11 @@ class Bot:
             self.send(*self.card(p, actual))
 
     def show_pnl(self):
-        """모든 손매매를 합친 손익. 실현손익은 수수료를 뺀 값."""
+        """모든 손매매를 합친 손익. 실현손익은 수수료를 빼고 페이백을 더한 값."""
         self.sync()
         led, hist = self.led.replay(self.mult)
+        paid = sum((h[3] for h in hist), D0)
+        hist = [(ts, c, gain, fee * (1 - self.rebate)) for ts, c, gain, fee in hist]
         held = [p for p in led.values() if p.qty]
         if not hist and not held:
             return self.send("손매매 기록이 없습니다.")
@@ -301,7 +304,10 @@ class Bot:
             short |= (abs(Decimal(str(a["size"]))) if a else D0) < p.qty
         for _, c, gain, fee in hist:
             coins.setdefault(c, [D0, D0])[0] += gain - fee
-        fees = sum((h[3] for h in hist), D0)
+        note = f"실현은 수수료 ${paid:,.2f}를 뺀 값, 펀딩비 제외"
+        if self.rebate:
+            note = (f"실현은 수수료 ${paid:,.2f}를 빼고 페이백 {fmt(self.rebate * 100)}%"
+                    f"(${paid * self.rebate:,.2f})를 더한 값, 펀딩비 제외")
         net = sum((h[2] - h[3] for h in hist), D0)
         total = net + open_pnl
 
@@ -311,7 +317,7 @@ class Bot:
         lines = [f"<b>📊 손매매 총손익</b> ({datetime.fromtimestamp(self.led.since(), KST):%Y-%m-%d}부터)",
                  f"{'🟩' if total >= 0 else '🟥'} <b>{money(total)}</b>",
                  f"실현 {money(net)} · 미실현 {money(open_pnl)}",
-                 f"<i>실현은 수수료 ${fees:,.2f}를 뺀 값, 펀딩비 제외</i>",
+                 f"<i>{note}</i>",
                  "", "<b>기간별 실현</b>"]
         for name, start in spans:
             s = sum((h[2] - h[3] for h in hist if h[0] >= start.timestamp()), D0)
@@ -677,7 +683,8 @@ def main():
     texts = [t.strip() for t in (env.get("MANUAL_TEXTS") or ",".join(MANUAL_TEXTS)).split(",") if t.strip()]
     led = Ledger(os.path.join(here, env.get("DB_PATH", "manual.db")), texts)
     Bot(Gate(env["GATE_KEY"], env["GATE_SECRET"]), Telegram(env["TG_TOKEN"]), led,
-        int(env["TG_USER_ID"]), env.get("LIVE") == "1", int(env.get("HISTORY_DAYS", 7))).run()
+        int(env["TG_USER_ID"]), env.get("LIVE") == "1", int(env.get("HISTORY_DAYS", 7)),
+        env.get("FEE_REBATE_PCT") or "75").run()
 
 
 if __name__ == "__main__":
