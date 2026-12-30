@@ -408,6 +408,13 @@ class BotTest(unittest.TestCase):
                             ("❓ 도움말", "포지션 관리")):
             self.assertIn(want, self.text(label))
 
+    def test_menu_comes_back_after_confirm(self):
+        self.mixed()
+        self.press(f"m:{C}:long:25")
+        self.assertIn("inline_keyboard", self.tg.sent[-1]["reply_markup"])
+        self.ok()
+        self.assertIn("keyboard", self.tg.sent[-1]["reply_markup"])
+
     def test_set_by_button(self):
         self.g.fill("long", 50, 1, "t-x")
         self.assertIn("장부 수정", self.text("📝 장부 수정"))

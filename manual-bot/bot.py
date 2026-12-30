@@ -104,12 +104,12 @@ class Bot:
         self.sync_fail = 0
 
     # --- 화면 ---
-    def send(self, text, buttons=None, menu=False):
+    def send(self, text, buttons=None):
         p = {"chat_id": self.uid, "text": text, "parse_mode": "HTML"}
         if buttons:
             p["reply_markup"] = {"inline_keyboard": [
                 [{"text": t, "callback_data": d} for t, d in row] for row in buttons]}
-        elif menu:
+        else:  # 텔레그램 앱이 메뉴를 접는 일이 있어 메시지마다 다시 붙인다
             p["reply_markup"] = {"keyboard": [[{"text": t} for t in row] for row in MENU_ROWS],
                                  "resize_keyboard": True, "is_persistent": True}
         return self.tg.call("sendMessage", **p)
@@ -606,7 +606,7 @@ class Bot:
             else:
                 self.ask_set(args)
         else:
-            self.send(HELP, menu=True)
+            self.send(HELP)
 
     # --- 실행 ---
     def watch(self):
@@ -644,7 +644,7 @@ class Bot:
             {"command": "orders", "description": "지정가 청산 목록"},
             {"command": "set", "description": "장부 수정"},
             {"command": "help", "description": "도움말"}])
-        self.send("손매매 관리 봇을 켰습니다. " + ("🔴 실주문 모드" if self.live else "🧪 모의 모드"), menu=True)
+        self.send("손매매 관리 봇을 켰습니다. " + ("🔴 실주문 모드" if self.live else "🧪 모의 모드"))
         offset, last = 0, 0.0
         while True:
             ups = self.tg.call("getUpdates", offset=offset, timeout=SYNC_SEC,
