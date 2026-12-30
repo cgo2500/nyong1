@@ -1,0 +1,13 @@
+[Unit]
+Description=Gate manual position Telegram bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=/opt/manual_bot
+ExecStart=/opt/manual_bot/.venv/bin/python bot.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
