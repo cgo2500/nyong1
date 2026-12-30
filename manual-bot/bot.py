@@ -19,14 +19,24 @@ CONFIRM_SEC = 60
 KST = timezone(timedelta(hours=9))
 KO = {"long": "롱", "short": "숏"}
 HELP = """<b>손매매 포지션 관리</b>
-/pos – 손매매 포지션 (평단·손익·청산 버튼)
-/pnl – 손매매 전체 합산 손익 (기간별·코인별)
-/orders – 대기 중인 지정가 청산 / 취소
-/set BTC 롱 0.05 96000 – 장부 직접 수정 (코인 수량, 평단)
-/set BTC 롱 0 – 장부에서 지우기 (주문은 안 나감)
+아래 버튼을 누르세요. 버튼이 안 보이면 입력창 옆 네모 아이콘을 누르면 나옵니다.
 
-지정가 청산은 버튼을 누른 뒤 <code>가격 수량</code>을 보냅니다.
+📌 포지션 – 평단·손익, 시장가·지정가·전체 청산
+📊 총손익 – 손매매 전체 합산 (기간별·코인별)
+📋 지정가 목록 – 대기 중인 지정가 청산 / 취소
+📝 장부 수정 – 수량·평단 고치기 (주문은 안 나감)
+
+지정가 청산은 포지션의 버튼을 누른 뒤 <code>가격 수량</code>을 보냅니다.
 예: <code>98500 50%</code> · <code>98500 0.02</code> · <code>+2% 전체</code> (평단에서 2% 이익인 가격)"""
+
+SET_HELP = """<b>장부 수정</b> (주문은 안 나감)
+<code>코인 방향 수량 평단</code>을 보내 주세요. 수량은 코인 개수입니다.
+예: <code>BTC 롱 0.05 96000</code>
+장부에서 지우기: <code>BTC 롱 0</code>"""
+# 채팅창 아래에 항상 보이는 버튼 -> 명령
+MENU = {"📌 포지션": "/pos", "📊 총손익": "/pnl", "📋 지정가 목록": "/orders",
+        "📝 장부 수정": "/set", "❓ 도움말": "/help"}
+MENU_ROWS = [["📌 포지션", "📊 총손익"], ["📋 지정가 목록", "📝 장부 수정", "❓ 도움말"]]
 
 
 class UserError(Exception):
@@ -86,18 +96,21 @@ class Bot:
         self.gate, self.tg, self.led = gate, tg, ledger
         self.uid, self.live, self.history = user_id, live, history_days
         self.confirms = {}   # token -> (만료, 함수)
-        self.awaiting = None  # 지정가 입력을 기다리는 (contract, side, 만료)
+        self.awaiting = None  # 입력을 기다리는 (contract, side, 만료). contract 가 None 이면 장부 수정
         self.warned = set()
         self.origins = {}     # 예약 주문 체결의 text -> 분류
         self.origin_fail = {}  # text -> 조회 실패 횟수
         self.sync_fail = 0
 
     # --- 화면 ---
-    def send(self, text, buttons=None):
+    def send(self, text, buttons=None, menu=False):
         p = {"chat_id": self.uid, "text": text, "parse_mode": "HTML"}
         if buttons:
             p["reply_markup"] = {"inline_keyboard": [
                 [{"text": t, "callback_data": d} for t, d in row] for row in buttons]}
+        elif menu:
+            p["reply_markup"] = {"keyboard": [[{"text": t} for t in row] for row in MENU_ROWS],
+                                 "resize_keyboard": True, "is_persistent": True}
         return self.tg.call("sendMessage", **p)
 
     def confirm(self, text, action):
@@ -513,6 +526,7 @@ class Bot:
             self.led.adjust(contract, side, qty, avg)
             self.warned.discard((contract, side))
             self.send("✅ 장부를 고쳤습니다. /pos")
+        self.awaiting = None
         text = f"{self.coins(contract, qty)} · 평단 {price_str(avg)}" if qty else "손매매 포지션 없음"
         self.confirm(f"<b>장부 수정</b> (주문은 나가지 않음)\n{contract} {KO[side]} → {text}", apply)
 
@@ -565,7 +579,7 @@ class Bot:
                       if n else "이미 분류한 체결입니다.")
 
     def on_text(self, text):
-        args = text.split()
+        args = MENU.get(text.strip(), text).split()
         if not args:
             return
         cmd = args[0].split("@")[0].lower()
@@ -575,12 +589,18 @@ class Bot:
             self.show_pnl()
         elif cmd == "/orders":
             self.show_orders()
+        elif cmd == "/set" and len(args) == 1:
+            self.awaiting = (None, None, time.time() + 300)
+            self.send(SET_HELP)
         elif cmd == "/set":
             self.ask_set(args[1:])
         elif not cmd.startswith("/") and self.awaiting and time.time() < self.awaiting[2]:
-            self.ask_limit(*self.awaiting[:2], text)
+            if self.awaiting[0]:
+                self.ask_limit(*self.awaiting[:2], text)
+            else:
+                self.ask_set(args)
         else:
-            self.send(HELP)
+            self.send(HELP, menu=True)
 
     # --- 실행 ---
     def watch(self):
@@ -618,7 +638,7 @@ class Bot:
             {"command": "orders", "description": "지정가 청산 목록"},
             {"command": "set", "description": "장부 수정"},
             {"command": "help", "description": "도움말"}])
-        self.send("손매매 관리 봇을 켰습니다. " + ("🔴 실주문 모드" if self.live else "🧪 모의 모드") + " /pos")
+        self.send("손매매 관리 봇을 켰습니다. " + ("🔴 실주문 모드" if self.live else "🧪 모의 모드"), menu=True)
         offset, last = 0, 0.0
         while True:
             ups = self.tg.call("getUpdates", offset=offset, timeout=SYNC_SEC,

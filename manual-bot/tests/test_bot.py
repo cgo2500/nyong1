@@ -5,7 +5,7 @@ import unittest
 from decimal import Decimal as D
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from bot import Bot  # noqa: E402
+from bot import MENU, MENU_ROWS, Bot  # noqa: E402
 from gate import GateError, GateUncertain  # noqa: E402
 from ledger import Ledger, classify  # noqa: E402
 
@@ -387,6 +387,32 @@ class BotTest(unittest.TestCase):
         s = self.press("pnl")
         self.assertIn("실현 +$3.85 · 미실현 +$0.00", s)
         self.assertIn("최근 7일 +$0.00", s)
+
+    def test_menu_buttons(self):
+        self.assertEqual(sorted(sum(MENU_ROWS, [])), sorted(MENU))
+        self.text("/start")
+        self.assertEqual([[b["text"] for b in r] for r in self.tg.sent[-1]["reply_markup"]["keyboard"]], MENU_ROWS)
+        self.mixed()
+        for label, want in (("📌 포지션", "평단"), ("📊 총손익", "총손익"), ("📋 지정가 목록", "지정가 청산이 없습니다"),
+                            ("❓ 도움말", "포지션 관리")):
+            self.assertIn(want, self.text(label))
+
+    def test_set_by_button(self):
+        self.g.fill("long", 50, 1, "t-x")
+        self.assertIn("장부 수정", self.text("📝 장부 수정"))
+        self.assertIn("장부 수정", self.text("btc 롱 0.002 96000"))
+        self.ok()
+        self.assertEqual((self.manual().qty, self.manual().avg), (20, 96000))
+        self.assertIn("포지션 관리", self.text("btc 롱 0"))  # 한 번 쓰면 입력 대기가 끝난다
+
+    def test_menu_switches_input_from_limit_to_set(self):
+        self.mixed()
+        self.press(f"l:{C}:long")
+        self.text("📝 장부 수정")
+        self.assertIn("예:", self.text("98500 50%"))
+        self.press(f"l:{C}:long")
+        self.assertIn("지정가 청산", self.text("101000 50%"))
+        self.assertFalse(self.g.orders)
 
     def test_stranger_ignored(self):
         self.assertIsNone(self.text("/pos", uid=8))

@@ -17,6 +17,8 @@ Gate는 체결마다 주문 출처(`text`)를 남깁니다.
 
 ## 기능
 
+채팅창 아래의 버튼 메뉴(포지션·총손익·지정가 목록·장부 수정·도움말)로 씁니다. 같은 명령을 직접 입력해도 됩니다.
+
 - `/pos`: 평단, 미실현 손익, ROI, 봇 물량과 합산 수량. 버튼으로 시장가 25/50/75%, 지정가, 전체 청산
 - `/pnl`: 손매매만 모두 합친 총손익. 실현(수수료 차감)·미실현, 오늘·7일·이번 달(KST), 코인별
 - 지정가: 버튼을 누르고 `98500 50%`, `98500 0.02`, `+2% 전체` 처럼 입력
@@ -53,7 +55,8 @@ Gate는 체결마다 주문 출처(`text`)를 남깁니다.
 cd /opt/manual_bot
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 cp .env.example .env && chmod 600 .env   # 값 입력
-.venv/bin/python bot.py                  # 모의 모드로 확인
+chown -R bot:bot /opt/manual_bot         # 서비스는 bot 계정으로 실행
+sudo -u bot .venv/bin/python bot.py      # 모의 모드로 확인
 cp manual-bot.service /etc/systemd/system/ && systemctl enable --now manual-bot
 ```
 
