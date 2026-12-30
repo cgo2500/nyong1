@@ -30,6 +30,7 @@ class FakeGate:
         self.trades, self.orders, self.n = [], {}, 0
         self.price, self.lag, self.timeout, self.reject = D(100000), False, False, False
         self.hidden, self.triggers = [], []
+        self.trigger_text, self.trigger_error, self.lookups = {}, None, 0
 
     def contract(self, c):
         return {"mult": D("0.0001"), "tick": D("0.1"), "step": D(1)}
@@ -92,6 +93,14 @@ class FakeGate:
 
     def open_orders(self, c):
         return [o for o in self.orders.values() if o["status"] == "open"]
+
+    def trigger_order(self, tid):
+        self.lookups += 1
+        if self.trigger_error:
+            raise self.trigger_error
+        if tid not in self.trigger_text:
+            raise GateError(404, "ORDER_NOT_FOUND", "")
+        return {"initial": {"text": self.trigger_text[tid]}}
 
     def trigger_orders(self, c):
         return self.triggers
@@ -305,6 +314,47 @@ class BotTest(unittest.TestCase):
         self.assertEqual(self.manual().qty, 40)
         self.press("cls:77:manual")
         self.assertEqual(self.manual().qty, 30)
+
+    def test_trigger_fill_is_sorted_by_its_origin(self):
+        self.mixed()
+        self.g.trigger_text = {"1": "api", "2": "app"}
+        n = len(self.tg.sent)
+        self.g.fill("long", -100, 95000, "ao-1")  # 전략 봇 스탑: 묻지도 알리지도 않음
+        self.b.sync()
+        self.b.sync()
+        self.assertEqual((self.manual().qty, len(self.tg.sent), self.g.lookups), (40, n, 1))
+        self.g.fill("long", -10, 105000, "ao-2")  # 앱에서 건 TP
+        self.b.sync()
+        self.assertEqual(self.manual().qty, 30)
+        self.assertIn("🔵 청산", self.last())
+
+    def test_trigger_lookup_retries_then_asks(self):
+        self.mixed()
+        self.g.trigger_error = GateUncertain("ReadTimeout")
+        self.g.fill("long", -10, 105000, "ao-3")
+        n = len(self.tg.sent)
+        for _ in range(2):
+            self.b.tick()
+        self.assertEqual(len(self.tg.sent), n)
+        self.b.tick()
+        self.assertIn("장부에 넣을까요", self.last())
+
+    def test_trigger_lookup_recovers(self):
+        self.mixed()
+        self.g.trigger_error = GateError(429, "TOO_MANY_REQUESTS", "")
+        self.g.trigger_text = {"4": "web"}
+        self.g.fill("long", -10, 105000, "ao-4")
+        self.b.tick()
+        self.assertEqual(self.manual().qty, 40)
+        self.g.trigger_error = None
+        self.b.tick()
+        self.assertEqual(self.manual().qty, 30)
+
+    def test_scaled_orders_are_manual(self):
+        self.g.fill("long", 20, 100000, "app-scaled")
+        self.g.fill("long", 20, 100000, "web-scaled")
+        self.b.sync()
+        self.assertEqual(self.manual().qty, 40)
 
     def test_set_then_new_fill(self):
         self.g.fill("long", 50, 1, "t-x")

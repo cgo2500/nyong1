@@ -108,6 +108,9 @@ class Gate:
         return self._call("GET", "/futures/usdt/price_orders",
                           {"status": "open", "contract": contract, "limit": 100})
 
+    def trigger_order(self, tid):
+        return self._call("GET", f"/futures/usdt/price_orders/{tid}")
+
     def order(self, oid):
         return self._call("GET", f"/futures/usdt/orders/{oid}")
 

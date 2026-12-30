@@ -11,7 +11,7 @@ from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal, InvalidOperation
 import requests
 
 from gate import Gate, GateError, GateUncertain
-from ledger import D0, OWN, Ledger, classify, split_fill
+from ledger import D0, MANUAL_TEXTS, OWN, Ledger, classify, split_fill
 
 log = logging.getLogger("manual-bot")
 SYNC_SEC = 5
@@ -88,6 +88,8 @@ class Bot:
         self.confirms = {}   # token -> (만료, 함수)
         self.awaiting = None  # 지정가 입력을 기다리는 (contract, side, 만료)
         self.warned = set()
+        self.origins = {}     # 예약 주문 체결의 text -> 분류
+        self.origin_fail = {}  # text -> 조회 실패 횟수
         self.sync_fail = 0
 
     # --- 화면 ---
@@ -123,7 +125,9 @@ class Bot:
         for o in self.led.active_orders():
             self.refresh_order(o)
         # 주문 상태를 먼저, 체결을 나중에 읽어야 '체결됐는데 장부에 없는' 양이 예약으로 잡힌다
-        new = self.led.add_fills(self.gate.fills(since, now + 60))
+        rows = self.gate.fills(since, now + 60)
+        texts = {r.get("text") or "" for r in rows}
+        new = self.led.add_fills(rows, {t: self.origin(t) for t in texts if t.startswith("ao-")})
         self.led.meta("cursor", now)
         if first:
             if n := len([f for f in new if f["cls"] == "unknown"]):
@@ -132,6 +136,20 @@ class Bot:
         elif new:
             self.notify_fills(new)
         self.trim_orders()
+
+    def origin(self, text):
+        """예약 주문(TP/SL) 체결 'ao-<번호>' 를 누가 걸었는지 원래 예약에서 찾는다."""
+        if text not in self.origins:
+            try:
+                r = self.gate.trigger_order(text[3:])
+                self.origins[text] = classify((r.get("initial") or {}).get("text"), self.led.manual_texts)
+            except (GateError, GateUncertain) as e:
+                gone = isinstance(e, GateError) and e.status in (400, 404)
+                n = self.origin_fail[text] = self.origin_fail.get(text, 0) + 1
+                if not gone and n < 3:
+                    raise  # 일시 오류: 이번 동기화를 멈추고 다음에 다시 조회한다
+                self.origins[text] = "unknown"  # 못 찾으면 사용자에게 묻는다
+        return self.origins[text]
 
     def refresh_order(self, o):
         try:
@@ -636,7 +654,7 @@ def main():
     missing = [k for k in ("TG_TOKEN", "TG_USER_ID", "GATE_KEY", "GATE_SECRET") if not env.get(k)]
     if missing:
         raise SystemExit(".env 에 값을 넣어 주세요: " + ", ".join(missing))
-    texts = [t.strip() for t in env.get("MANUAL_TEXTS", "web,app").split(",") if t.strip()]
+    texts = [t.strip() for t in (env.get("MANUAL_TEXTS") or ",".join(MANUAL_TEXTS)).split(",") if t.strip()]
     led = Ledger(os.path.join(here, env.get("DB_PATH", "manual.db")), texts)
     Bot(Gate(env["GATE_KEY"], env["GATE_SECRET"]), Telegram(env["TG_TOKEN"]), led,
         int(env["TG_USER_ID"]), env.get("LIVE") == "1", int(env.get("HISTORY_DAYS", 7))).run()

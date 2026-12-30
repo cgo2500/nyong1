@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 OWN = "t-mh-"  # 이 봇이 낸 청산 주문의 표시
+MANUAL_TEXTS = ("web", "app", "web-scaled", "app-scaled")  # -scaled = 분할 주문
 D0 = Decimal(0)
 
 
@@ -19,7 +20,7 @@ def classify(text, manual_texts):
         return "manual"
     if text.startswith("t-") or text in ("api", "apiv4"):
         return "bot"
-    return "unknown"  # ao-…(예약 주문), liq-…(강제 청산) 등
+    return "unknown"  # ao-…(예약 주문, Bot.origin 이 다시 나눔), liq-…(강제 청산) 등
 
 
 def split_fill(size, close_size):
@@ -49,7 +50,7 @@ class Pos:
 
 
 class Ledger:
-    def __init__(self, path, manual_texts=("web", "app")):
+    def __init__(self, path, manual_texts=MANUAL_TEXTS):
         self.manual_texts = set(manual_texts)
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
@@ -69,12 +70,13 @@ class Ledger:
         with self.db:
             self.db.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", (k, str(v)))
 
-    def add_fills(self, rows):
-        """새 체결만 저장하고 돌려준다. 봇 체결은 저장하지 않는다."""
+    def add_fills(self, rows, origins=None):
+        """새 체결만 저장하고 돌려준다. 봇 체결은 저장하지 않는다.
+        origins = {text: 분류}. 예약 주문처럼 text 만으로 알 수 없는 체결의 분류."""
         new = []
         with self.db:
             for r in rows:
-                cls = classify(r.get("text"), self.manual_texts)
+                cls = (origins or {}).get(r.get("text")) or classify(r.get("text"), self.manual_texts)
                 if cls == "bot":
                     continue
                 tid = str(r.get("trade_id") or r.get("id"))
