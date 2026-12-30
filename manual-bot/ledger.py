@@ -60,6 +60,9 @@ class Ledger:
         CREATE TABLE IF NOT EXISTS adjusts(ts REAL, contract TEXT, side TEXT, qty TEXT, avg TEXT);
         CREATE TABLE IF NOT EXISTS orders(text TEXT PRIMARY KEY, oid TEXT, contract TEXT, side TEXT,
           qty TEXT, price TEXT, left_ TEXT, active INTEGER, ts REAL);
+        CREATE TABLE IF NOT EXISTS stops(key TEXT PRIMARY KEY, id TEXT, contract TEXT, side TEXT,
+          qty TEXT, price TEXT, active INTEGER, ts REAL);
+        CREATE TABLE IF NOT EXISTS mine(k TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
         """)
 
@@ -74,9 +77,12 @@ class Ledger:
         """새 체결만 저장하고 돌려준다. 봇 체결은 저장하지 않는다.
         origins = {text: 분류}. 예약 주문처럼 text 만으로 알 수 없는 체결의 분류."""
         new = []
+        mine = {r["k"] for r in self.db.execute("SELECT k FROM mine")}
         with self.db:
             for r in rows:
                 cls = (origins or {}).get(r.get("text")) or classify(r.get("text"), self.manual_texts)
+                if str(r["order_id"]) in mine:
+                    cls = "manual"
                 if cls == "bot":
                     continue
                 tid = str(r.get("trade_id") or r.get("id"))
@@ -147,16 +153,43 @@ class Ledger:
         return self.db.execute("SELECT MIN(ts) FROM (SELECT ts FROM fills WHERE cls='manual' "
                                "UNION ALL SELECT ts FROM adjusts)").fetchone()[0]
 
-    # --- 이 봇이 낸 주문 ---
-    def add_order(self, text, contract, side, qty, price):
+    # --- 출처 표시와 상관없이 손매매로 볼 것: 이 봇이 고친 주문 번호, 이 봇이 건 손절의 'ao-<번호>' ---
+    def add_mine(self, k):
         with self.db:
-            self.db.execute("INSERT INTO orders VALUES(?,?,?,?,?,?,?,1,?)", (
-                text, None, contract, side, str(qty), str(price or 0), str(qty), time.time()))
+            self.db.execute("INSERT OR IGNORE INTO mine VALUES(?)", (str(k),))
 
-    def update_order(self, text, oid, left, active):
+    def is_mine(self, k):
+        return self.db.execute("SELECT 1 FROM mine WHERE k=?", (str(k),)).fetchone() is not None
+
+    # --- 이 봇이 건 손절 ---
+    def add_stop(self, key, contract, side, qty, price):
         with self.db:
-            self.db.execute("UPDATE orders SET oid=COALESCE(?,oid), left_=?, active=? WHERE text=?",
-                            (oid and str(oid), str(left), int(active), text))
+            self.db.execute("INSERT INTO stops VALUES(?,?,?,?,?,?,1,?)",
+                            (key, None, contract, side, str(qty), str(price), time.time()))
+
+    def set_stop(self, key, tid, active):
+        if tid:
+            self.add_mine(f"ao-{tid}")
+        with self.db:
+            self.db.execute("UPDATE stops SET id=COALESCE(?,id), active=? WHERE key=?",
+                            (tid and str(tid), int(active), key))
+
+    def active_stops(self, contract=None, side=None):
+        return [r for r in self.db.execute("SELECT * FROM stops WHERE active=1 ORDER BY ts, rowid")
+                if contract in (None, r["contract"]) and side in (None, r["side"])]
+
+    # --- 이 봇이 낸 주문 ---
+    def add_order(self, text, contract, side, qty, price, oid=None):
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO orders VALUES(?,?,?,?,?,?,?,1,?)", (
+                text, oid and str(oid), contract, side, str(qty), str(price or 0), str(qty), time.time()))
+
+    def update_order(self, text, oid, left, active, qty=None, price=None):
+        with self.db:
+            self.db.execute("UPDATE orders SET oid=COALESCE(?,oid), left_=?, active=?, "
+                            "qty=COALESCE(?,qty), price=COALESCE(?,price) WHERE text=?",
+                            (oid and str(oid), str(left), int(active),
+                             qty and str(qty), price and str(price), text))
 
     def active_orders(self, contract=None, side=None):
         return [r for r in self.db.execute("SELECT * FROM orders WHERE active=1 ORDER BY ts")
@@ -168,6 +201,6 @@ class Ledger:
         for o in self.db.execute("SELECT * FROM orders WHERE contract=? AND side=?", (contract, side)):
             due = Decimal(o["qty"]) - (D0 if o["active"] else Decimal(o["left_"]))
             seen = sum((abs(Decimal(f["size"])) for f in self.db.execute(
-                "SELECT size FROM fills WHERE text=?", (o["text"],))), D0)
+                "SELECT size FROM fills WHERE text=? OR oid=?", (o["text"], o["oid"]))), D0)
             total += max(D0, due - seen)
         return total

@@ -24,6 +24,11 @@ class GateUncertain(Exception):
     """시간 초과·5xx. 요청이 처리됐는지 알 수 없음."""
 
 
+def num(q):
+    """주문 수량. 정수 계약은 문서대로 정수로, 소수 계약만 문자열로 보낸다."""
+    return int(q) if q == q.to_integral_value() else format(q.normalize(), "f")
+
+
 class Gate:
     def __init__(self, key, secret):
         self.key, self.secret = key, secret
@@ -83,6 +88,10 @@ class Gate:
         t = self._call("GET", "/futures/usdt/tickers", {"contract": contract})
         return Decimal(str(t[0]["mark_price"]))
 
+    def last(self, contract):
+        t = self._call("GET", "/futures/usdt/tickers", {"contract": contract})
+        return Decimal(str(t[0]["last"]))
+
     def fills(self, since, until):
         """기간 안의 내 체결 전부. 다 못 받으면 예외를 낸다 (장부가 틀어지지 않게)."""
         out, limit = [], 100
@@ -106,9 +115,39 @@ class Gate:
                 break
         return out
 
-    def trigger_orders(self, contract):
-        return self._call("GET", "/futures/usdt/price_orders",
-                          {"status": "open", "contract": contract, "limit": 100})
+    def trigger_orders(self, contract=None):
+        """대기 중인 예약 주문(TP/SL). contract 가 없으면 모든 코인."""
+        out, limit = [], 100
+        only = {"contract": contract} if contract else {}
+        for page in range(20):
+            rows = self._call("GET", "/futures/usdt/price_orders", {
+                "status": "open", "limit": limit, "offset": page * limit, **only})
+            out += rows
+            if len(rows) < limit:
+                break
+        return out
+
+    def place_stop(self, contract, side, qty, price):
+        """최근 체결가가 price 에 닿으면 side 포지션을 qty(장)만큼 시장가로 줄이는 손절."""
+        assert qty > 0
+        return self._call("POST", "/futures/usdt/price_orders", body={
+            "initial": {"contract": contract, "size": num(-qty if side == "long" else qty),
+                        "price": "0", "tif": "ioc", "reduce_only": True},
+            "trigger": {"strategy_type": 0, "price_type": 0, "price": format(price, "f"),
+                        "rule": 2 if side == "long" else 1},
+            "order_type": f"plan-close-{side}-position"})
+
+    def cancel_trigger(self, tid):
+        return self._call("DELETE", f"/futures/usdt/price_orders/{tid}")
+
+    def amend(self, oid, size=None, price=None):
+        """대기 주문 수정. size 는 이미 체결된 양을 포함한 전체 수량(부호 포함)."""
+        body = {}
+        if size is not None:
+            body["size"] = num(size)
+        if price is not None:
+            body["price"] = format(price, "f")
+        return self._call("PUT", f"/futures/usdt/orders/{oid}", body=body)
 
     def trigger_order(self, tid):
         return self._call("GET", f"/futures/usdt/price_orders/{tid}")
@@ -124,7 +163,7 @@ class Gate:
         assert qty > 0
         size = -qty if side == "long" else qty
         return self._call("POST", "/futures/usdt/orders", body={
-            "contract": contract, "size": format(size.normalize(), "f"),
+            "contract": contract, "size": num(size),
             "price": "0" if price is None else format(price, "f"),
             "tif": "ioc" if price is None else "gtc",
             "reduce_only": True, "text": text})

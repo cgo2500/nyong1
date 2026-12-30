@@ -21,13 +21,14 @@ KO = {"long": "롱", "short": "숏"}
 HELP = """<b>손매매 포지션 관리</b>
 아래 버튼을 누르세요. 버튼이 안 보이면 입력창 옆 네모 아이콘을 누르면 나옵니다.
 
-📌 포지션 – 평단·손익, 시장가·지정가·전체 청산
+📌 포지션 – 평단·손익, 시장가·지정가·전체 청산, 손절 설정
 📊 총손익 – 손매매 전체 합산 (기간별·코인별)
-📋 대기 주문 – 대기 중인 손매매 지정가 / 취소
+📋 대기 주문 – 손매매 지정가 수정·취소, TP/SL 보기
 📝 장부 수정 – 수량·평단 고치기 (주문은 안 나감)
 
 지정가 청산은 수량 버튼(25~100%)을 고른 뒤 가격만 보냅니다.
-예: <code>98500</code> · <code>+2%</code> (평단에서 2% 이익인 가격)"""
+예: <code>98500</code> · <code>+2%</code> (평단에서 2% 이익인 가격)
+손절은 <code>95000</code> · <code>-2%</code> 처럼 보냅니다. 손매매 수량만큼만 걸리고, 수량이 바뀌면 따라갑니다."""
 
 SET_HELP = """<b>장부 수정</b> (주문은 안 나감)
 <code>코인 방향 수량 평단</code>을 보내 주세요. 수량은 코인 개수입니다.
@@ -61,6 +62,19 @@ def money(d):
 
 def floor_step(q, step):
     return (q / step).to_integral_value(ROUND_DOWN) * step
+
+
+def order_kind(o):
+    """대기 주문 -> (방향, 청산인지). 포지션 전체 청산은 방향을 모를 수 있다(None)."""
+    size, auto = Decimal(str(o["size"])), o.get("auto_size") or ""
+    if o.get("is_reduce_only") or o.get("is_close"):
+        return ("short" if size > 0 or "short" in auto else "long" if size < 0 or "long" in auto else None), True
+    return ("long" if size > 0 else "short"), False
+
+
+def kind_ko(o):
+    side, closing = order_kind(o)
+    return f"{KO.get(side, '')} {'청산' if closing else '진입'}".strip()
 
 
 def number(s):
@@ -97,7 +111,8 @@ class Bot:
         self.uid, self.live, self.history = user_id, live, history_days
         self.rebate = Decimal(rebate_pct) / 100  # 낸 수수료 중 페이백으로 돌려받는 비율
         self.confirms = {}   # token -> (만료, 함수)
-        self.awaiting = None  # 입력을 기다리는 (contract, side, 만료, 수량%). contract 가 None 이면 장부 수정
+        self.awaiting = None  # 입력을 기다리는 (만료, 받은 글을 처리할 함수)
+        self.fit_fail = set()
         self.warned = set()
         self.origins = {}     # 예약 주문 체결의 text -> 분류
         self.origin_fail = {}  # text -> 조회 실패 횟수
@@ -140,6 +155,7 @@ class Bot:
         since = now - self.history * 86400 if first else float(cursor) - 300
         for o in self.led.active_orders():
             self.refresh_order(o)
+        gone = self.refresh_stops()
         # 주문 상태를 먼저, 체결을 나중에 읽어야 '체결됐는데 장부에 없는' 양이 예약으로 잡힌다
         rows = self.gate.fills(since, now + 60)
         texts = {r.get("text") or "" for r in rows}
@@ -152,9 +168,18 @@ class Bot:
         elif new:
             self.notify_fills(new)
         self.trim_orders()
+        if gone:
+            led = self.led.positions(self.mult)
+            for s, why in gone:
+                if (p := led.get((s["contract"], s["side"]))) and p.qty:
+                    self.send(f"⚠️ {s['contract']} {KO[s['side']]} 손절 {fmt(Decimal(s['price']))} 이 없어졌습니다 "
+                              f"({html.escape(why)}). 필요하면 /pos 에서 다시 설정해 주세요.")
+        self.fit_stops()
 
     def origin(self, text):
         """예약 주문(TP/SL) 체결 'ao-<번호>' 를 누가 걸었는지 원래 예약에서 찾는다."""
+        if self.led.is_mine(text):
+            return "manual"
         if text not in self.origins:
             try:
                 r = self.gate.trigger_order(text[3:])
@@ -177,11 +202,121 @@ class Bot:
                 self.send(f"⚠️ {o['contract']} 청산 주문을 거래소에서 찾을 수 없습니다. "
                           "체결 여부를 Gate 앱에서 확인해 주세요.")
             return
-        left, done = abs(Decimal(str(r["left"]))), r["status"] == "finished"
-        self.led.update_order(o["text"], r["id"], left, not done)
+        left, done = self.save_order(o, r)
         if done and left and Decimal(o["price"]) > 0:
             self.send(f"ℹ️ {o['contract']} {KO[o['side']]} 지정가 청산 {fmt(Decimal(o['price']))} 이 "
                       f"취소됐습니다 (남은 {self.coins(o['contract'], left)}, 사유 {r.get('finish_as')}).")
+
+    def save_order(self, o, r):
+        """거래소의 주문 상태를 장부에 옮긴다. 지정가는 앱에서 고칠 수도 있어 수량·가격도 맞춘다."""
+        left, done = abs(Decimal(str(r["left"]))), r["status"] == "finished"
+        now = {}
+        if Decimal(o["price"]) > 0:
+            now = {"qty": abs(Decimal(str(r["size"]))), "price": Decimal(str(r["price"]))}
+        self.led.update_order(o["text"], r["id"], left, not done, **now)
+        return left, done
+
+    # --- 손절 ---
+    def refresh_stops(self):
+        """이 봇이 건 손절의 상태를 읽는다. 발동 없이 없어진 것 [(손절, 사유)] 를 돌려준다."""
+        gone = []
+        for s in self.led.active_stops():
+            if not s["id"]:
+                self.find_stop(s)
+                continue
+            try:
+                r = self.gate.trigger_order(s["id"])
+            except GateError as e:
+                if e.status != 404:
+                    raise
+                r = {"status": "finished", "finish_as": "찾을 수 없음"}
+            if r["status"] not in ("finished", "invalid"):
+                continue
+            if r.get("finish_as") == "succeeded":
+                # 발동으로 생긴 시장가 주문을 이 봇의 주문으로 올려, 체결이 장부에 잡힐 때까지 그 양을 뺀다
+                self.led.add_order(f"ao-{s['id']}", s["contract"], s["side"], Decimal(s["qty"]), None,
+                                   r.get("trade_id") or None)
+                self.send(f"🛑 {s['contract']} {KO[s['side']]} 손절 {fmt(Decimal(s['price']))} 이 발동했습니다.")
+            else:
+                gone.append((s, r.get("finish_as") or r["status"]))
+            self.led.set_stop(s["key"], None, False)
+        return gone
+
+    def find_stop(self, s):
+        """응답을 못 받은 손절이 실제로 걸렸는지 찾는다."""
+        known = {r["id"] for r in self.led.db.execute("SELECT id FROM stops WHERE id IS NOT NULL")}
+        want = Decimal(s["qty"]) * (-1 if s["side"] == "long" else 1)
+        same = [t for t in self.gate.trigger_orders(s["contract"])
+                if str(t["id"]) not in known and Decimal(str(t["initial"]["size"])) == want
+                and Decimal(str(t["trigger"]["price"])) == Decimal(s["price"])
+                and float(t.get("create_time") or 0) >= s["ts"] - 10]
+        if same:
+            self.led.set_stop(s["key"], max(same, key=lambda t: float(t["create_time"]))["id"], True)
+        elif time.time() - s["ts"] > 60:
+            self.led.set_stop(s["key"], None, False)
+            self.send(f"⚠️ {s['contract']} {KO[s['side']]} 손절 {fmt(Decimal(s['price']))} 이 걸리지 않았습니다. "
+                      "/pos 에서 다시 설정해 주세요.")
+
+    def drop_stop(self, s):
+        """손절 취소. 그사이 발동했으면 False (다음 동기화가 처리한다)."""
+        try:
+            self.gate.cancel_trigger(s["id"])
+        except GateError:
+            pass  # 이미 끝난 손절. 바로 아래에서 상태를 읽는다
+        r = self.gate.trigger_order(s["id"])
+        if r["status"] == "open":
+            raise UserError("손절이 아직 취소되지 않았습니다. 다시 시도해 주세요.")
+        if r.get("finish_as") == "succeeded":
+            return False
+        self.led.set_stop(s["key"], None, False)
+        return True
+
+    def replace_stop(self, contract, side, qty, price):
+        """새 손절을 먼저 건 뒤 옛 손절을 취소한다. 실패해도 손절이 없는 순간이 생기지 않는다."""
+        old = self.led.active_stops(contract, side)
+        if any(not s["id"] for s in old):
+            raise UserError("앞서 건 손절이 접수됐는지 확인하는 중입니다. 잠시 뒤 다시 눌러 주세요.")
+        key = secrets.token_hex(8)
+        self.led.add_stop(key, contract, side, qty, price)  # 전송 전에 기록: 응답이 없어도 찾을 수 있게
+        try:
+            r = self.gate.place_stop(contract, side, qty, price)
+        except GateError:
+            self.led.set_stop(key, None, False)
+            raise
+        self.led.set_stop(key, r["id"], True)
+        fired = [s for s in old if not self.drop_stop(s)]
+        if fired:
+            self.drop_stop(next(s for s in self.led.active_stops(contract, side) if s["key"] == key))
+            raise UserError("바꾸는 사이 기존 손절이 발동했습니다. /pos 로 확인해 주세요.")
+
+    def fit_stops(self):
+        """손절 수량을 손매매 수량에 맞춘다. 더 크면 봇 물량을 닫고, 작으면 일부가 보호되지 않는다."""
+        if not self.live:
+            return
+        led = self.led.positions(self.mult)
+        for contract, side in {(s["contract"], s["side"]) for s in self.led.active_stops()}:
+            stops = self.led.active_stops(contract, side)
+            if any(not s["id"] for s in stops) or (contract, side) in self.warned:
+                continue
+            p = led.get((contract, side))
+            want = floor_step(p.qty, Decimal(1)) if p else D0
+            try:
+                for s in stops[:-1]:
+                    self.drop_stop(s)
+                s = stops[-1]
+                if want == 0:
+                    if self.drop_stop(s):
+                        self.send(f"ℹ️ 손매매 포지션이 끝나 {contract} {KO[side]} 손절을 취소했습니다.")
+                elif Decimal(s["qty"]) != want:
+                    self.replace_stop(contract, side, want, Decimal(s["price"]))
+                    self.send(f"ℹ️ {contract} {KO[side]} 손절 {fmt(Decimal(s['price']))} 의 수량을 "
+                              f"{self.coins(contract, want)}로 맞췄습니다.")
+            except (GateError, UserError) as e:
+                k = (stops[-1]["key"], str(want))
+                if k not in self.fit_fail:
+                    self.fit_fail.add(k)
+                    self.send(f"⚠️ {contract} {KO[side]} 손절 수량을 손매매 수량에 맞추지 못했습니다: "
+                              f"{html.escape(str(e))}\n/pos 에서 손절을 확인해 주세요.")
 
     def notify_fills(self, new):
         groups = {}
@@ -241,15 +376,22 @@ class Bot:
         r = self.gate.order(o["oid"] or o["text"])
         if r["status"] != "finished":
             raise UserError("지정가 주문이 아직 취소되지 않았습니다. 다시 시도해 주세요.")
-        self.led.update_order(o["text"], r["id"], abs(Decimal(str(r["left"]))), False)
+        self.save_order(o, r)
 
     # --- 수량 ---
+    def app_order(self, o):
+        """앱·웹에서 직접 건 손매매 주문인지."""
+        oid, text = str(o["id"]), o.get("text") or ""
+        if text.startswith(OWN) or oid in {r["oid"] for r in self.led.active_orders()}:
+            return False
+        return self.led.is_mine(oid) or classify(text, self.led.manual_texts) == "manual"
+
     def app_closes(self, contract, side):
         """앱·웹에서 직접 걸어 둔 이 방향의 청산 지정가."""
         out = []
         for o in self.gate.open_orders(contract):
-            text, size = o.get("text") or "", Decimal(str(o["size"]))
-            if text.startswith(OWN) or classify(text, self.led.manual_texts) != "manual":
+            size = Decimal(str(o["size"]))
+            if not self.app_order(o):
                 continue
             if not (o.get("is_reduce_only") or o.get("is_close")):
                 continue
@@ -355,6 +497,10 @@ class Bot:
         used = self.led.reserved(c, p.side)
         if used:
             lines.append(f"지정가 청산 대기 {self.coins(c, used)}")
+        stops = self.led.active_stops(c, p.side)
+        for s in stops:
+            lines.append(f"🛑 손절 {fmt(Decimal(s['price']))} · {self.coins(c, Decimal(s['qty']))}"
+                         + ("" if s["id"] else " (접수 확인 중)"))
         real = abs(Decimal(str(a["size"]))) if a else D0
         if real >= p.qty:
             lines.append(f"<i>계좌 합산 {self.coins(c, real)}, 그중 봇 {self.coins(c, real - p.qty)}</i>")
@@ -364,6 +510,7 @@ class Bot:
         return "\n".join(lines), [
             [(f"시장가 {n}%", f"m:{k}:{n}") for n in (25, 50, 75)],
             [("지정가 청산", f"l:{k}"), ("🔴 전체 청산", f"f:{k}")],
+            [("🛑 손절 수정", f"s:{k}"), ("손절 취소", f"d:{k}")] if stops else [("🛑 손절 설정", f"s:{k}")],
             [("🔄 새로고침", "pos"), ("📊 총손익", "pnl")]]
 
     def part(self, p, pct):
@@ -394,6 +541,8 @@ class Bot:
         mark = Decimal(str(a["mark_price"]))
         n = len(self.led.active_orders(contract, side)) + len(self.app_closes(contract, side))
         note = f"\n대기 중인 손매매 청산 지정가 {n}건을 먼저 취소합니다." if n else ""
+        if self.led.active_stops(contract, side):
+            note += "\n이 봇으로 건 손절도 취소합니다."
         self.confirm(f"<b>{contract} {KO[side]} 손매매 전체 청산 (시장가)</b>\n{self.coins(contract, p.qty)}\n"
                      f"현재가 {price_str(mark)} 기준 {money(p.pnl(mark, self.mult(contract)))} 예상"
                      f"{note}\n봇 물량은 그대로 둡니다.",
@@ -406,22 +555,264 @@ class Bot:
                 self.cancel_own(o)
             for o in self.app_closes(contract, side):
                 self.gate.cancel(o["id"])
-            self.sync()
-            p, avail, _ = self.state(contract, side)
-            if p.qty > seen_qty:
-                raise UserError("확인하는 사이 손매매 수량이 늘었습니다. 다시 눌러 주세요.")
-            if avail <= 0:
-                raise UserError("방금 낸 주문의 체결을 반영하는 중입니다. 잠시 뒤 /pos 로 확인해 주세요.")
-            qty = avail
+            stops = self.led.active_stops(contract, side)
+            if any(not s["id"] for s in stops):
+                raise UserError("앞서 건 손절이 접수됐는지 확인하는 중입니다. 잠시 뒤 다시 눌러 주세요.")
+            if not all([self.drop_stop(s) for s in stops]):
+                raise UserError("방금 손절이 발동했습니다. 잠시 뒤 /pos 로 확인해 주세요.")
+            try:
+                return self.full_close_now(contract, side, seen_qty)
+            except (GateError, GateUncertain, UserError):
+                if stops:
+                    self.send(f"⚠️ {contract} {KO[side]} 손절은 이미 취소했습니다. "
+                              "포지션이 남아 있으면 다시 설정해 주세요.")
+                raise
+        self.execute(contract, side, seen_qty, None)
+
+    def full_close_now(self, contract, side, seen_qty):
+        """지정가와 손절을 취소한 뒤 남은 손매매 수량을 시장가로 닫는다."""
+        self.sync()
+        p, avail, _ = self.state(contract, side)
+        if p.qty > seen_qty:
+            raise UserError("확인하는 사이 손매매 수량이 늘었습니다. 다시 눌러 주세요.")
+        if avail <= 0:
+            raise UserError("방금 낸 주문의 체결을 반영하는 중입니다. 잠시 뒤 /pos 로 확인해 주세요.")
+        self.execute(contract, side, avail, None)
+        left = [o for o in self.gate.trigger_orders(contract)
+                if (o.get("initial") or {}).get("text") in self.led.manual_texts]
+        if left:
+            self.send(f"⚠️ 앱에서 건 {contract} TP/SL 예약 {len(left)}건이 남아 있습니다. "
+                      "그대로 두면 봇 물량을 청산할 수 있으니 앱에서 확인해 주세요.")
+
+    def wait_input(self, action):
+        self.awaiting = (time.time() + 300, action)
+
+    def parse_price(self, contract, side, ps, avg=None):
+        """'98500' 또는 '+2%'(평단에서 2% 이익인 가격)를 호가 단위 가격으로."""
+        if ps[-1:] == "%":
+            if avg is None:
+                raise UserError("진입 주문은 가격을 숫자로 보내 주세요. 예: <code>98500</code>")
+            if ps[0] not in "+-":
+                raise UserError("비율 가격은 +2% 나 -1% 처럼 부호를 붙여 주세요.")
+            move = number(ps[1:-1]) / 100 * (1 if ps[0] == "+" else -1)
+            price = avg * (1 + move * (1 if side == "long" else -1))
         else:
-            qty = seen_qty
-        self.execute(contract, side, qty, None)
-        if self.live:
-            left = [o for o in self.gate.trigger_orders(contract)
-                    if (o.get("initial") or {}).get("text") in self.led.manual_texts]
-            if left:
-                self.send(f"⚠️ 앱에서 건 {contract} TP/SL 예약 {len(left)}건이 남아 있습니다. "
-                          "그대로 두면 봇 물량을 청산할 수 있으니 앱에서 확인해 주세요.")
+            price = number(ps)
+        tick = self.gate.contract(contract)["tick"]
+        price = ((price / tick).to_integral_value(ROUND_HALF_UP) * tick).quantize(tick)
+        if price <= 0:
+            raise UserError("가격이 0보다 커야 합니다.")
+        return price
+
+    # --- 손절 설정 ---
+    def ask_stop_price(self, contract, side):
+        self.sync()
+        p, _, _ = self.state(contract, side)
+        old = self.led.active_stops(contract, side)
+        self.wait_input(lambda t: self.ask_stop(contract, side, t))
+        now = f"\n지금 손절 {fmt(Decimal(old[-1]['price']))}" if old else ""
+        self.send(f"<b>{contract} {KO[side]} 손절 {'수정' if old else '설정'}</b>\n"
+                  f"평단 {price_str(p.avg)} · 현재 {price_str(self.gate.last(contract))}{now}\n"
+                  "손절 가격을 입력해 주세요. <code>-2%</code> 는 평단에서 2% 손실인 가격입니다.",
+                  ask="손절 가격 (예: 95000 또는 -2%)")
+
+    def stop_plan(self, contract, side, price):
+        """(장부 포지션, 손절 수량). 걸 수 없으면 오류."""
+        p, _, _ = self.state(contract, side)
+        qty, last = floor_step(p.qty, Decimal(1)), self.gate.last(contract)
+        if qty <= 0:
+            raise UserError("손절은 1계약 단위로만 걸 수 있어 이 수량에는 설정할 수 없습니다.")
+        if price >= last if side == "long" else price <= last:
+            raise UserError(f"{KO[side]} 손절은 현재가({price_str(last)})보다 {'낮아야' if side == 'long' else '높아야'} "
+                            "합니다. 가격을 다시 보내 주세요.")
+        return p, qty
+
+    def ask_stop(self, contract, side, text):
+        self.sync()
+        p, _, _ = self.state(contract, side)
+        price = self.parse_price(contract, side, text.strip(), p.avg)
+        p, qty = self.stop_plan(contract, side, price)
+        old = self.led.active_stops(contract, side)
+        self.awaiting = None
+        was = f"{fmt(Decimal(old[-1]['price']))} → " if old else ""
+        rest = f"\n⚠️ {self.coins(contract, p.qty - qty)}은 1계약보다 작아 손절에서 빠집니다." if p.qty > qty else ""
+        self.confirm(f"<b>{contract} {KO[side]} 손절 {'수정' if old else '설정'}</b>\n가격 {was}{fmt(price)}\n"
+                     f"수량 {self.coins(contract, qty)} (손매매 수량, 바뀌면 따라감)\n"
+                     f"발동하면 {money(p.pnl(price, self.mult(contract), qty))} 예상{rest}\n"
+                     "<i>최근 체결가가 닿으면 시장가로 청산합니다. 급변할 때는 더 불리하게 체결될 수 있습니다.</i>",
+                     lambda: self.set_stop(contract, side, price))
+
+    def set_stop(self, contract, side, price):
+        name = f"{contract} {KO[side]} 손절 {fmt(price)}"
+        if not self.live:
+            return self.send(f"🧪 모의: {name} 을 걸었을 것입니다. (LIVE=1 이면 실제 주문)")
+        self.sync()
+        _, qty = self.stop_plan(contract, side, price)
+        try:
+            self.replace_stop(contract, side, qty, price)
+        except GateError as e:
+            raise UserError(f"❌ {name} 거절: {html.escape(str(e))}")
+        except GateUncertain:
+            return self.send(f"⚠️ {name}: 응답을 못 받아 접수 여부를 확인하는 중입니다. 잠시 뒤 /pos 로 확인해 주세요.")
+        self.send(f"✅ {name} · {self.coins(contract, qty)} 를 걸었습니다.")
+
+    def ask_drop_stop(self, contract, side):
+        self.sync()
+        stops = self.led.active_stops(contract, side)
+        if not stops:
+            raise UserError("이 봇으로 건 손절이 없습니다.")
+        self.confirm(f"<b>{contract} {KO[side]} 손절 취소</b>\n가격 {fmt(Decimal(stops[-1]['price']))}",
+                     lambda: self.drop_stops(contract, side))
+
+    def drop_stops(self, contract, side):
+        if not self.live:
+            return self.send("🧪 모의 모드라 취소를 보내지 않았습니다.")
+        self.sync()
+        stops = self.led.active_stops(contract, side)
+        if any(not s["id"] for s in stops):
+            raise UserError("손절이 접수됐는지 확인하는 중입니다. 잠시 뒤 다시 눌러 주세요.")
+        if not all([self.drop_stop(s) for s in stops]):
+            raise UserError("이미 발동한 손절입니다. /pos 로 확인해 주세요.")
+        self.send(f"✅ {contract} {KO[side]} 손절을 취소했습니다.")
+
+    # --- 대기 주문 수정·취소 ---
+    def load_order(self, oid):
+        try:
+            o = self.gate.order(oid)
+        except GateError as e:
+            if e.status == 404:
+                raise UserError("이미 끝난 주문입니다. /orders")
+            raise
+        own = (o.get("text") or "").startswith(OWN) or str(o["id"]) in {r["oid"] for r in self.led.active_orders()}
+        if not own and not self.app_order(o):
+            raise UserError("손매매 주문이 아니라서 바꿀 수 없습니다.")
+        if o["status"] != "open":
+            raise UserError("이미 끝난 주문입니다. /orders")
+        return o
+
+    def order_card(self, oid):
+        self.sync()
+        o = self.load_order(oid)
+        c, size, left = o["contract"], Decimal(str(o["size"])), abs(Decimal(str(o["left"])))
+        price, mark = Decimal(str(o["price"])), self.gate.mark(c)
+        lines = [f"<b>{html.escape(c)} {kind_ko(o)} 지정가</b>", f"가격 {fmt(price)} · 현재 {price_str(mark)}"]
+        edit = [("가격 수정", f"ep:{oid}"), ("수량 수정", f"eq:{oid}")]
+        if size:
+            lines.append(f"남은 수량 {self.coins(c, left)} (${fmt(left * self.mult(c) * price, 0)})")
+            if left < abs(size):
+                lines.append(f"이미 체결 {self.coins(c, abs(size) - left)}")
+        else:
+            lines.append("⚠️ 포지션 전체를 닫는 주문이라 봇 물량까지 닫힙니다. 여기서는 취소만 됩니다.")
+            edit = []
+        self.send("\n".join(lines), [edit, [("주문 취소", f"c:{oid}")]] if edit else [[("주문 취소", f"c:{oid}")]])
+
+    def ask_amend_value(self, oid, field):
+        o = self.load_order(oid)
+        c, left = o["contract"], abs(Decimal(str(o["left"])))
+        self.wait_input(lambda t: self.ask_amend(oid, field, t))
+        if field == "price":
+            tail = " <code>+2%</code> 는 평단에서 2% 이익인 가격입니다." if order_kind(o)[1] else ""
+            self.send(f"{html.escape(c)} {kind_ko(o)} 지정가 {fmt(Decimal(str(o['price'])))} · "
+                      f"현재 {price_str(self.gate.mark(c))}\n새 가격을 입력해 주세요.{tail}", ask="새 가격")
+        else:
+            self.send(f"{html.escape(c)} {kind_ko(o)} 지정가 · 남은 수량 {self.coins(c, left)}\n"
+                      "새로 남길 수량을 코인 개수로 입력해 주세요.", ask=f"새 수량 (예: {fmt(left * self.mult(c))})")
+
+    def amend_check(self, o, new_left):
+        """청산 주문은 손매매 수량 안에서만 고친다. 장부 포지션(진입이면 None)을 돌려준다."""
+        if not Decimal(str(o["size"])):
+            raise UserError("포지션 전체를 닫는 주문은 앱에서 고쳐 주세요.")
+        side, closing = order_kind(o)
+        if not closing:
+            return None
+        p, avail, _ = self.state(o["contract"], side)
+        left = abs(Decimal(str(o["left"])))
+        if new_left > left and new_left > avail + left:
+            raise UserError(f"이 주문은 {self.coins(o['contract'], avail + left)}까지 늘릴 수 있습니다 (손매매 수량 기준).")
+        return p
+
+    def ask_amend(self, oid, field, text):
+        self.sync()
+        o = self.load_order(oid)
+        c, side = o["contract"], order_kind(o)[0]
+        info, buy = self.gate.contract(c), Decimal(str(o["size"])) > 0
+        price, left = Decimal(str(o["price"])), abs(Decimal(str(o["left"])))
+        new_price, new_left = price, left
+        if field == "qty":
+            new_left = floor_step(number(text.strip()) / info["mult"], info["step"])
+            if new_left <= 0:
+                raise UserError(f"최소 주문 수량({self.coins(c, info['step'])})보다 작습니다. 없애려면 주문 취소를 눌러 주세요.")
+        p = self.amend_check(o, new_left)
+        if field == "price":
+            new_price = self.parse_price(c, side, text.strip(), p and p.avg)
+        if (new_price, new_left) == (price, left):
+            raise UserError("지금과 같은 값입니다. 다른 값을 보내 주세요.")
+        self.awaiting = None
+        mark = self.gate.mark(c)
+        lines = [f"<b>{html.escape(c)} {kind_ko(o)} 지정가 수정</b>"]
+        arrow = lambda a, b: a if a == b else f"{a} → <b>{b}</b>"
+        lines.append("가격 " + arrow(fmt(price), fmt(new_price)) + f" (현재 {price_str(mark)})")
+        lines.append("남은 수량 " + arrow(self.coins(c, left), self.coins(c, new_left)))
+        lines.append("주문 금액 " + arrow(f"${fmt(left * info['mult'] * price, 0)}",
+                                       f"${fmt(new_left * info['mult'] * new_price, 0)}"))
+        if p:
+            lines.append(f"체결되면 {money(p.pnl(new_price, info['mult'], new_left))} 예상")
+        if new_price != price and (new_price >= mark if buy else new_price <= mark):
+            lines.append("⚠️ 현재가보다 불리한 가격이라 <b>바로 체결</b>될 수 있습니다.")
+        seen = (Decimal(str(o["size"])), left, price)
+        self.confirm("\n".join(lines), lambda: self.amend(oid, field, new_price, new_left, seen))
+
+    def amend(self, oid, field, new_price, new_left, seen):
+        if not self.live:
+            return self.send("🧪 모의: 주문을 고쳤을 것입니다. (LIVE=1 이면 실제 수정)")
+        self.sync()
+        o = self.load_order(oid)
+        size, left = Decimal(str(o["size"])), abs(Decimal(str(o["left"])))
+        if (size, left, Decimal(str(o["price"]))) != seen:
+            raise UserError("확인하는 사이 주문이 바뀌었거나 일부 체결됐습니다. /orders 에서 다시 골라 주세요.")
+        self.amend_check(o, new_left)
+        self.led.add_mine(oid)  # 고친 뒤 출처 표시가 바뀌어도 손매매로 잡히게
+        name = f"{o['contract']} {kind_ko(o)} 지정가"
+        total = abs(size) - left + new_left  # 거래소의 수량은 이미 체결된 양을 포함한다
+        try:
+            r = (self.gate.amend(oid, price=new_price) if field == "price" else
+                 self.gate.amend(oid, size=total if size > 0 else -total))
+        except GateError as e:
+            raise UserError(f"❌ {name} 수정 거절: {html.escape(str(e))}")
+        except GateUncertain:
+            return self.send(f"⚠️ {name}: 응답을 못 받았습니다. /orders 에서 바뀌었는지 확인해 주세요.")
+        row = next((x for x in self.led.active_orders() if x["oid"] == str(oid)), None)
+        if row:
+            self.save_order(row, r)
+        if r["status"] == "finished":
+            how = "바로 체결됐습니다" if r.get("finish_as") == "filled" else f"끝났습니다 (사유 {r.get('finish_as')})"
+            return self.send(f"ℹ️ {name}: 고치는 중 주문이 {how}. /pos")
+        self.send(f"✅ {name}를 고쳤습니다: {fmt(Decimal(str(r['price'])))} · "
+                  f"남은 {self.coins(o['contract'], abs(Decimal(str(r['left']))))}")
+
+    def ask_cancel(self, oid):
+        o = self.load_order(oid)
+        self.confirm(f"<b>{html.escape(o['contract'])} {kind_ko(o)} 지정가 취소</b>\n가격 {fmt(Decimal(str(o['price'])))}"
+                     + (f" · {self.coins(o['contract'], abs(Decimal(str(o['left']))))}" if Decimal(str(o["size"])) else ""),
+                     lambda: self.cancel_order(oid))
+
+    def cancel_order(self, oid):
+        if not self.live:
+            return self.send("🧪 모의 모드라 취소를 보내지 않았습니다.")
+        o = self.load_order(oid)
+        row = next((x for x in self.led.active_orders() if x["oid"] == str(oid)), None)
+        if row:
+            self.cancel_own(row)
+        else:
+            try:
+                self.gate.cancel(oid)
+            except GateError:
+                pass  # 이미 끝난 주문. 바로 아래에서 상태를 읽는다
+        r = self.gate.order(oid)
+        if r["status"] != "finished":
+            raise UserError("주문이 아직 취소되지 않았습니다. 다시 시도해 주세요.")
+        name = f"{o['contract']} {kind_ko(o)} 지정가 {fmt(Decimal(str(o['price'])))}"
+        self.send(f"ℹ️ {name} 은 이미 체결됐습니다." if r.get("finish_as") == "filled" else f"✅ {name} 을 취소했습니다.")
 
     def limit_menu(self, contract, side):
         """지정가 청산 1단계: 수량 고르기."""
@@ -430,7 +821,7 @@ class Bot:
         step = self.gate.contract(contract)["step"]
         qtys = [(n, floor_step(p.qty * n / 100, step)) for n in (25, 50, 75, 100)]
         rows = [(f"{n}% · {self.coins(contract, q)}", f"q:{contract}:{side}:{n}") for n, q in qtys if q > 0]
-        self.awaiting = (contract, side, time.time() + 300, None)
+        self.wait_input(lambda t: self.ask_limit(contract, side, t))
         wait = f"\n지금 청산할 수 있는 수량 {self.coins(contract, avail)}" if avail < p.qty else ""
         self.send(f"<b>{contract} {KO[side]} 지정가 청산</b>\n평단 {price_str(p.avg)} · "
                   f"현재 {price_str(Decimal(str(a['mark_price'])))}{wait}\n청산할 수량을 고르세요.",
@@ -442,7 +833,7 @@ class Bot:
         p, avail, a = self.state(contract, side)
         q = self.part(p, pct)
         self.check(contract, avail, q)
-        self.awaiting = (contract, side, time.time() + 300, pct)
+        self.wait_input(lambda t: self.ask_limit(contract, side, t, pct))
         self.send(f"<b>{contract} {KO[side]} {self.coins(contract, q)} ({fmt(pct)}%) 지정가 청산</b>\n"
                   f"평단 {price_str(p.avg)} · 현재 {price_str(Decimal(str(a['mark_price'])))}\n"
                   "가격을 입력해 주세요. <code>+2%</code> 는 평단에서 2% 이익인 가격입니다.",
@@ -460,16 +851,7 @@ class Bot:
         p, avail, a = self.state(contract, side)
         info = self.gate.contract(contract)
         ps, qs = m.groups()
-        if ps[-1] == "%":
-            if ps[0] not in "+-":
-                raise UserError("비율 가격은 +2% 나 -1% 처럼 부호를 붙여 주세요.")
-            move = number(ps[1:-1]) / 100 * (1 if ps[0] == "+" else -1)
-            price = p.avg * (1 + move * (1 if side == "long" else -1))
-        else:
-            price = number(ps)
-        price = ((price / info["tick"]).to_integral_value(ROUND_HALF_UP) * info["tick"]).quantize(info["tick"])
-        if price <= 0:
-            raise UserError("가격이 0보다 커야 합니다.")
+        price = self.parse_price(contract, side, ps, p.avg)
         if qs == "전체":
             qty = self.part(p, Decimal(100))
         elif qs[-1] == "%":
@@ -524,31 +906,84 @@ class Bot:
     def show_orders(self):
         self.sync()
         rows = [o for o in self.led.active_orders() if Decimal(o["price"]) > 0]
-        app = [o for o in self.gate.open_orders()
-               if not (o.get("text") or "").startswith(OWN)
-               and classify(o.get("text"), self.led.manual_texts) == "manual"]
-        if not rows and not app:
-            return self.send("대기 중인 손매매 지정가가 없습니다.")
+        app = [o for o in self.gate.open_orders() if self.app_order(o)]
+        stops = self.led.active_stops()
+        triggers = [t for t in self.gate.trigger_orders()
+                    if classify((t.get("initial") or {}).get("text"), self.led.manual_texts) == "manual"]
+        if not (rows or app or stops or triggers):
+            return self.send("대기 중인 손매매 지정가와 TP/SL이 없습니다.")
         for o in rows:
             self.send(f"{o['contract']} {KO[o['side']]} 지정가 청산 {fmt(Decimal(o['price']))}\n"
                       f"남은 {self.coins(o['contract'], Decimal(o['left_']))} / "
                       f"{self.coins(o['contract'], Decimal(o['qty']))}",
-                      [[("주문 취소", f"x:{o['text']}")]])
+                      [[("수정·취소", f"o:{o['oid']}") if o["oid"] else ("주문 취소", f"x:{o['text']}")]])
         if app:
-            self.send(self.app_list(app))
+            self.send(*self.app_list(app))
+        for s in stops:
+            k = f"{s['contract']}:{s['side']}"
+            self.send(f"🛑 {s['contract']} {KO[s['side']]} 손절 {fmt(Decimal(s['price']))}\n"
+                      f"{self.coins(s['contract'], Decimal(s['qty']))}" + ("" if s["id"] else " (접수 확인 중)"),
+                      [[("손절 수정", f"s:{k}"), ("손절 취소", f"d:{k}")]])
+        if triggers:
+            self.send(*self.trigger_list(triggers))
+
+    def trigger_line(self, t):
+        """앱·웹에서 건 예약 주문 한 줄: (이름, 설명)"""
+        i, tr = t["initial"], t["trigger"]
+        c, size, kind = i["contract"], Decimal(str(i.get("size") or 0)), t.get("order_type") or ""
+        price, up = fmt(Decimal(str(tr["price"]))), int(tr.get("rule") or 0) == 1
+        if i.get("is_reduce_only") or i.get("is_close") or "close" in kind:
+            side = "long" if "long" in kind + (i.get("auto_size") or "") or (not kind and size < 0) else "short"
+            what = f"{KO[side]} {'익절' if up == (side == 'long') else '손절'}"
+        else:
+            what = f"{'롱' if size > 0 else '숏'} 예약 진입"
+        name = f"{c.removesuffix('_USDT')} {what} {price}"
+        return name, self.coins(c, abs(size)) if size else "⚠️ 포지션 전체 (봇 물량까지 닫힘)"
+
+    def trigger_list(self, triggers):
+        """앱·웹에서 건 TP/SL. 취소만 된다."""
+        lines = [f"<b>📱 앱·웹에서 건 TP/SL {len(triggers)}건</b>", "<i>취소하려면 아래에서 고르세요.</i>", ""]
+        buttons = []
+        for t in triggers[:30]:
+            name, qty = self.trigger_line(t)
+            lines.append(f"{html.escape(name)} · {qty}")
+            buttons.append([(f"✖ {name}", f"t:{t['id']}")])
+        if len(triggers) > 30:
+            lines.append(f"그 밖 {len(triggers) - 30}건")
+        return "\n".join(lines), buttons
+
+    def load_trigger(self, tid):
+        t = self.gate.trigger_order(tid)
+        if classify((t.get("initial") or {}).get("text"), self.led.manual_texts) != "manual":
+            raise UserError("손매매 TP/SL이 아니라서 취소할 수 없습니다.")
+        if t["status"] != "open":
+            raise UserError("이미 끝난 TP/SL입니다. /orders")
+        return t
+
+    def ask_cancel_trigger(self, tid):
+        name, qty = self.trigger_line(self.load_trigger(tid))
+        self.confirm(f"<b>앱·웹에서 건 TP/SL 취소</b>\n{html.escape(name)} · {qty}", lambda: self.cancel_trigger(tid))
+
+    def cancel_trigger(self, tid):
+        if not self.live:
+            return self.send("🧪 모의 모드라 취소를 보내지 않았습니다.")
+        name = self.trigger_line(self.load_trigger(tid))[0]
+        try:
+            self.gate.cancel_trigger(tid)
+        except GateError:
+            pass  # 이미 끝난 예약. 바로 아래에서 상태를 읽는다
+        t = self.gate.trigger_order(tid)
+        if t["status"] == "open":
+            raise UserError("TP/SL이 아직 취소되지 않았습니다. 다시 시도해 주세요.")
+        self.send(f"ℹ️ {html.escape(name)} 은 이미 발동했습니다. /pos" if t.get("finish_as") == "succeeded"
+                  else f"✅ {html.escape(name)} 을 취소했습니다.")
 
     def app_list(self, orders):
-        """앱·웹에서 건 지정가 목록 (보기만)."""
-        lines = [f"<b>📱 앱·웹에서 건 지정가 {len(orders)}건</b>", "<i>보기만 됩니다. 취소는 앱에서 하세요.</i>"]
-        groups = {}
+        """앱·웹에서 건 지정가 목록과, 고칠 주문을 고르는 버튼."""
+        lines = [f"<b>📱 앱·웹에서 건 지정가 {len(orders)}건</b>", "<i>고치거나 취소하려면 아래에서 고르세요.</i>"]
+        groups, buttons = {}, []
         for o in orders:
-            size, auto = Decimal(str(o["size"])), o.get("auto_size") or ""
-            if o.get("is_reduce_only") or o.get("is_close"):
-                side = "숏" if size > 0 or "short" in auto else "롱" if size < 0 or "long" in auto else ""
-                kind = f"{side} 청산".strip()
-            else:
-                kind = "롱 진입" if size > 0 else "숏 진입"
-            groups.setdefault((o["contract"], kind), []).append(o)
+            groups.setdefault((o["contract"], kind_ko(o)), []).append(o)
         room = 40
         for (c, kind), os_ in sorted(groups.items()):
             lines += ["", f"<b>{html.escape(c.removesuffix('_USDT'))} {kind}</b> {len(os_)}건"]
@@ -557,10 +992,11 @@ class Bot:
                 left = abs(Decimal(str(o["left"])))
                 qty = self.coins(c, left) if Decimal(str(o["size"])) else "포지션 전체"
                 lines.append(f"{fmt(Decimal(str(o['price'])))} · {qty}")
+                buttons.append((f"{c.removesuffix('_USDT')} {kind} {fmt(Decimal(str(o['price'])))}", f"o:{o['id']}"))
             if len(os_) > max(0, room):
                 lines.append(f"그 밖 {len(os_) - max(0, room)}건")
             room -= len(os_)
-        return "\n".join(lines)
+        return "\n".join(lines), [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
 
     def cancel_cmd(self, text):
         o = next((o for o in self.led.active_orders() if o["text"] == text), None)
@@ -638,6 +1074,18 @@ class Bot:
             self.limit_menu(a[0], a[1])
         elif cmd == "q":
             self.ask_price(a[0], a[1], Decimal(a[2]))
+        elif cmd == "s":
+            self.ask_stop_price(a[0], a[1])
+        elif cmd == "d":
+            self.ask_drop_stop(a[0], a[1])
+        elif cmd == "o":
+            self.order_card(rest)
+        elif cmd in ("ep", "eq"):
+            self.ask_amend_value(rest, "price" if cmd == "ep" else "qty")
+        elif cmd == "c":
+            self.ask_cancel(rest)
+        elif cmd == "t":
+            self.ask_cancel_trigger(rest)
         elif cmd == "x":
             self.cancel_cmd(rest)
         elif cmd == "cls":
@@ -657,15 +1105,12 @@ class Bot:
         elif cmd == "/orders":
             self.show_orders()
         elif cmd == "/set" and len(args) == 1:
-            self.awaiting = (None, None, time.time() + 300, None)
+            self.wait_input(lambda t: self.ask_set(t.split()))
             self.send(SET_HELP)
         elif cmd == "/set":
             self.ask_set(args[1:])
-        elif not cmd.startswith("/") and self.awaiting and time.time() < self.awaiting[2]:
-            if self.awaiting[0]:
-                self.ask_limit(*self.awaiting[:2], text, self.awaiting[3])
-            else:
-                self.ask_set(args)
+        elif not cmd.startswith("/") and self.awaiting and time.time() < self.awaiting[0]:
+            self.awaiting[1](text)
         else:
             self.send(HELP)
 
