@@ -91,7 +91,7 @@ class FakeGate:
             raise GateError(400, "ORDER_FINISHED", "")
         o.update(status="finished", finish_as="cancelled")
 
-    def open_orders(self, c):
+    def open_orders(self, c=None):
         return [o for o in self.orders.values() if o["status"] == "open"]
 
     def trigger_order(self, tid):
@@ -438,7 +438,7 @@ class BotTest(unittest.TestCase):
         self.text("/start")
         self.assertEqual([[b["text"] for b in r] for r in self.tg.sent[-1]["reply_markup"]["keyboard"]], MENU_ROWS)
         self.mixed()
-        for label, want in (("📌 포지션", "평단"), ("📊 총손익", "총손익"), ("📋 지정가 목록", "지정가 청산이 없습니다"),
+        for label, want in (("📌 포지션", "평단"), ("📊 총손익", "총손익"), ("📋 대기 주문", "지정가가 없습니다"),
                             ("❓ 도움말", "포지션 관리")):
             self.assertIn(want, self.text(label))
 
@@ -448,6 +448,38 @@ class BotTest(unittest.TestCase):
         self.assertIn("inline_keyboard", self.tg.sent[-1]["reply_markup"])
         self.ok()
         self.assertIn("keyboard", self.tg.sent[-1]["reply_markup"])
+
+    def test_orders_show_app_limits_but_not_bot(self):
+        self.mixed()
+        self.press(f"q:{C}:long:50")
+        self.text("102000")
+        self.ok()
+        def add(oid, text, size, price, **kw):
+            self.g.orders[oid] = {"id": oid, "text": text, "contract": C, "size": size, "status": "open",
+                                  "left": size.lstrip("-"), "price": price, **kw}
+        add("a1", "app-scaled", "10", "95000")
+        add("a2", "app-scaled", "10", "96000")
+        add("a3", "web", "-5", "110000", is_reduce_only=True)
+        add("a4", "app", "0", "120000", is_close=True)
+        add("b1", "t-atropos", "-7", "77777", is_reduce_only=True)
+        n = len(self.tg.sent)
+        s = self.text("📋 대기 주문")
+        self.assertEqual(len(self.tg.sent) - n, 2)
+        self.assertIn("지정가 청산 102,000", self.tg.sent[-2]["text"])
+        self.assertIn("지정가 4건", s)
+        self.assertIn("<b>BTC 롱 진입</b> 2건\n96,000 · 0.001 BTC\n95,000 · 0.001 BTC", s)
+        self.assertIn("<b>BTC 롱 청산</b> 1건\n110,000 · 0.0005 BTC", s)
+        self.assertIn("120,000 · 포지션 전체", s)
+        self.assertNotIn("77,777", s)
+        self.assertNotIn("102,000", s)
+
+    def test_orders_list_is_capped(self):
+        app = [{"contract": f"C{i % 3}_USDT", "size": "1", "left": "1", "price": str(i + 1), "text": "app"}
+               for i in range(100)]
+        s = self.b.app_list(app)
+        self.assertEqual(s.count(" · "), 40)
+        self.assertLess(len(s), 4096)
+        self.assertIn("그 밖 33건", s)
 
     def test_set_by_button(self):
         self.g.fill("long", 50, 1, "t-x")

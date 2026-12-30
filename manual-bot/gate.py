@@ -94,11 +94,13 @@ class Gate:
                 return out
         raise GateUncertain("체결 내역이 너무 많음 (HISTORY_DAYS를 줄이세요)")
 
-    def open_orders(self, contract):
+    def open_orders(self, contract=None):
+        """대기 중인 지정가. contract 가 없으면 모든 코인."""
         out, limit = [], 100
+        only = {"contract": contract} if contract else {}
         for page in range(20):
             rows = self._call("GET", "/futures/usdt/orders", {
-                "status": "open", "contract": contract, "limit": limit, "offset": page * limit})
+                "status": "open", "limit": limit, "offset": page * limit, **only})
             out += rows
             if len(rows) < limit:
                 break

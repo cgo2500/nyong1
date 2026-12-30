@@ -23,7 +23,7 @@ HELP = """<b>손매매 포지션 관리</b>
 
 📌 포지션 – 평단·손익, 시장가·지정가·전체 청산
 📊 총손익 – 손매매 전체 합산 (기간별·코인별)
-📋 지정가 목록 – 대기 중인 지정가 청산 / 취소
+📋 대기 주문 – 대기 중인 손매매 지정가 / 취소
 📝 장부 수정 – 수량·평단 고치기 (주문은 안 나감)
 
 지정가 청산은 수량 버튼(25~100%)을 고른 뒤 가격만 보냅니다.
@@ -34,9 +34,9 @@ SET_HELP = """<b>장부 수정</b> (주문은 안 나감)
 예: <code>BTC 롱 0.05 96000</code>
 장부에서 지우기: <code>BTC 롱 0</code>"""
 # 채팅창 아래에 항상 보이는 버튼 -> 명령
-MENU = {"📌 포지션": "/pos", "📊 총손익": "/pnl", "📋 지정가 목록": "/orders",
+MENU = {"📌 포지션": "/pos", "📊 총손익": "/pnl", "📋 대기 주문": "/orders",
         "📝 장부 수정": "/set", "❓ 도움말": "/help"}
-MENU_ROWS = [["📌 포지션", "📊 총손익"], ["📋 지정가 목록", "📝 장부 수정", "❓ 도움말"]]
+MENU_ROWS = [["📌 포지션", "📊 총손익"], ["📋 대기 주문", "📝 장부 수정"], ["❓ 도움말"]]
 
 
 class UserError(Exception):
@@ -524,13 +524,43 @@ class Bot:
     def show_orders(self):
         self.sync()
         rows = [o for o in self.led.active_orders() if Decimal(o["price"]) > 0]
-        if not rows:
-            return self.send("이 봇으로 건 지정가 청산이 없습니다.")
+        app = [o for o in self.gate.open_orders()
+               if not (o.get("text") or "").startswith(OWN)
+               and classify(o.get("text"), self.led.manual_texts) == "manual"]
+        if not rows and not app:
+            return self.send("대기 중인 손매매 지정가가 없습니다.")
         for o in rows:
             self.send(f"{o['contract']} {KO[o['side']]} 지정가 청산 {fmt(Decimal(o['price']))}\n"
                       f"남은 {self.coins(o['contract'], Decimal(o['left_']))} / "
                       f"{self.coins(o['contract'], Decimal(o['qty']))}",
                       [[("주문 취소", f"x:{o['text']}")]])
+        if app:
+            self.send(self.app_list(app))
+
+    def app_list(self, orders):
+        """앱·웹에서 건 지정가 목록 (보기만)."""
+        lines = [f"<b>📱 앱·웹에서 건 지정가 {len(orders)}건</b>", "<i>보기만 됩니다. 취소는 앱에서 하세요.</i>"]
+        groups = {}
+        for o in orders:
+            size, auto = Decimal(str(o["size"])), o.get("auto_size") or ""
+            if o.get("is_reduce_only") or o.get("is_close"):
+                side = "숏" if size > 0 or "short" in auto else "롱" if size < 0 or "long" in auto else ""
+                kind = f"{side} 청산".strip()
+            else:
+                kind = "롱 진입" if size > 0 else "숏 진입"
+            groups.setdefault((o["contract"], kind), []).append(o)
+        room = 40
+        for (c, kind), os_ in sorted(groups.items()):
+            lines += ["", f"<b>{html.escape(c.removesuffix('_USDT'))} {kind}</b> {len(os_)}건"]
+            os_.sort(key=lambda o: -Decimal(str(o["price"])))
+            for o in os_[:max(0, room)]:
+                left = abs(Decimal(str(o["left"])))
+                qty = self.coins(c, left) if Decimal(str(o["size"])) else "포지션 전체"
+                lines.append(f"{fmt(Decimal(str(o['price'])))} · {qty}")
+            if len(os_) > max(0, room):
+                lines.append(f"그 밖 {len(os_) - max(0, room)}건")
+            room -= len(os_)
+        return "\n".join(lines)
 
     def cancel_cmd(self, text):
         o = next((o for o in self.led.active_orders() if o["text"] == text), None)
@@ -672,7 +702,7 @@ class Bot:
         self.tg.call("setMyCommands", commands=[
             {"command": "pos", "description": "손매매 포지션"},
             {"command": "pnl", "description": "손매매 총손익"},
-            {"command": "orders", "description": "지정가 청산 목록"},
+            {"command": "orders", "description": "대기 주문"},
             {"command": "set", "description": "장부 수정"},
             {"command": "help", "description": "도움말"}])
         self.send("손매매 관리 봇을 켰습니다. " + ("🔴 실주문 모드" if self.live else "🧪 모의 모드"))
