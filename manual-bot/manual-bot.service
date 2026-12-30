@@ -4,6 +4,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
+User=bot
 WorkingDirectory=/opt/manual_bot
 ExecStart=/opt/manual_bot/.venv/bin/python bot.py
 Restart=always
