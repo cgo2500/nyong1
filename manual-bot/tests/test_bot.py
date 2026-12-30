@@ -260,6 +260,40 @@ class BotTest(unittest.TestCase):
         self.press("x:" + self.b.led.active_orders()[0]["text"])
         self.assertEqual(self.b.led.reserved(C, "long"), 0)
 
+    def test_limit_by_buttons(self):
+        self.mixed()
+        self.press(f"l:{C}:long")
+        kb = sum(self.tg.sent[-1]["reply_markup"]["inline_keyboard"], [])
+        self.assertEqual([b["text"] for b in kb],
+                         ["25% · 0.001 BTC", "50% · 0.002 BTC", "75% · 0.003 BTC", "100% · 0.004 BTC"])
+        self.assertIn("수량 버튼", self.text("102000"))
+        self.press(kb[2]["callback_data"])
+        self.assertTrue(self.tg.sent[-1]["reply_markup"]["force_reply"])
+        self.assertIn("숫자가 아닙니다", self.text("abc"))  # 틀리면 다시 입력할 수 있다
+        s = self.text("102000")
+        self.assertIn("가격 102,000", s)
+        self.assertIn("0.003 BTC (75%)", s)
+        self.ok()
+        o = self.b.led.active_orders()[0]
+        self.assertEqual((D(o["qty"]), D(o["price"])), (30, 102000))
+        self.press(f"q:{C}:long:50")
+        self.assertIn("청산할 수 있는 수량은 0.001 BTC", self.last())
+
+    def test_limit_button_percent_price(self):
+        self.g.fill("short", 40, 100000, "app")
+        self.b.sync()
+        self.press(f"q:{C}:short:100")
+        s = self.text("+2%")
+        self.assertIn("가격 98,000", s)
+        self.assertIn("0.004 BTC (100%)", s)
+
+    def test_limit_buttons_skip_too_small(self):
+        self.g.fill("long", 2, 100000, "app")
+        self.b.sync()
+        self.press(f"l:{C}:long")
+        kb = sum(self.tg.sent[-1]["reply_markup"]["inline_keyboard"], [])
+        self.assertEqual([b["callback_data"][-3:] for b in kb], [":50", ":75", "100"])
+
     def test_limit_input_and_immediate_warning(self):
         self.mixed()
         self.press(f"l:{C}:long")

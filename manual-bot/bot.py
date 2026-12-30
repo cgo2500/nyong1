@@ -26,8 +26,8 @@ HELP = """<b>손매매 포지션 관리</b>
 📋 지정가 목록 – 대기 중인 지정가 청산 / 취소
 📝 장부 수정 – 수량·평단 고치기 (주문은 안 나감)
 
-지정가 청산은 포지션의 버튼을 누른 뒤 <code>가격 수량</code>을 보냅니다.
-예: <code>98500 50%</code> · <code>98500 0.02</code> · <code>+2% 전체</code> (평단에서 2% 이익인 가격)"""
+지정가 청산은 수량 버튼(25~100%)을 고른 뒤 가격만 보냅니다.
+예: <code>98500</code> · <code>+2%</code> (평단에서 2% 이익인 가격)"""
 
 SET_HELP = """<b>장부 수정</b> (주문은 안 나감)
 <code>코인 방향 수량 평단</code>을 보내 주세요. 수량은 코인 개수입니다.
@@ -97,18 +97,20 @@ class Bot:
         self.uid, self.live, self.history = user_id, live, history_days
         self.rebate = Decimal(rebate_pct) / 100  # 낸 수수료 중 페이백으로 돌려받는 비율
         self.confirms = {}   # token -> (만료, 함수)
-        self.awaiting = None  # 입력을 기다리는 (contract, side, 만료). contract 가 None 이면 장부 수정
+        self.awaiting = None  # 입력을 기다리는 (contract, side, 만료, 수량%). contract 가 None 이면 장부 수정
         self.warned = set()
         self.origins = {}     # 예약 주문 체결의 text -> 분류
         self.origin_fail = {}  # text -> 조회 실패 횟수
         self.sync_fail = 0
 
     # --- 화면 ---
-    def send(self, text, buttons=None):
+    def send(self, text, buttons=None, ask=None):
         p = {"chat_id": self.uid, "text": text, "parse_mode": "HTML"}
         if buttons:
             p["reply_markup"] = {"inline_keyboard": [
                 [{"text": t, "callback_data": d} for t, d in row] for row in buttons]}
+        elif ask:  # 입력창을 열고 안내 문구를 띄운다
+            p["reply_markup"] = {"force_reply": True, "input_field_placeholder": ask}
         else:  # 텔레그램 앱이 메뉴를 접는 일이 있어 메시지마다 다시 붙인다
             p["reply_markup"] = {"keyboard": [[{"text": t} for t in row] for row in MENU_ROWS],
                                  "resize_keyboard": True, "is_persistent": True}
@@ -421,10 +423,39 @@ class Bot:
                 self.send(f"⚠️ 앱에서 건 {contract} TP/SL 예약 {len(left)}건이 남아 있습니다. "
                           "그대로 두면 봇 물량을 청산할 수 있으니 앱에서 확인해 주세요.")
 
-    def ask_limit(self, contract, side, text):
+    def limit_menu(self, contract, side):
+        """지정가 청산 1단계: 수량 고르기."""
+        self.sync()
+        p, avail, a = self.state(contract, side)
+        step = self.gate.contract(contract)["step"]
+        qtys = [(n, floor_step(p.qty * n / 100, step)) for n in (25, 50, 75, 100)]
+        rows = [(f"{n}% · {self.coins(contract, q)}", f"q:{contract}:{side}:{n}") for n, q in qtys if q > 0]
+        self.awaiting = (contract, side, time.time() + 300, None)
+        wait = f"\n지금 청산할 수 있는 수량 {self.coins(contract, avail)}" if avail < p.qty else ""
+        self.send(f"<b>{contract} {KO[side]} 지정가 청산</b>\n평단 {price_str(p.avg)} · "
+                  f"현재 {price_str(Decimal(str(a['mark_price'])))}{wait}\n청산할 수량을 고르세요.",
+                  [rows[i:i + 2] for i in range(0, len(rows), 2)])
+
+    def ask_price(self, contract, side, pct):
+        """지정가 청산 2단계: 가격 입력받기."""
+        self.sync()
+        p, avail, a = self.state(contract, side)
+        q = self.part(p, pct)
+        self.check(contract, avail, q)
+        self.awaiting = (contract, side, time.time() + 300, pct)
+        self.send(f"<b>{contract} {KO[side]} {self.coins(contract, q)} ({fmt(pct)}%) 지정가 청산</b>\n"
+                  f"평단 {price_str(p.avg)} · 현재 {price_str(Decimal(str(a['mark_price'])))}\n"
+                  "가격을 입력해 주세요. <code>+2%</code> 는 평단에서 2% 이익인 가격입니다.",
+                  ask="가격 입력 (예: 98500 또는 +2%)")
+
+    def ask_limit(self, contract, side, text, pct=None):
+        if len(text.split()) == 1:
+            if pct is None:
+                raise UserError("수량 버튼을 먼저 골라 주세요.")
+            text = f"{text.strip()} {pct}%"
         m = re.fullmatch(r"\s*(\S+)\s+(\S+)\s*", text)
         if not m:
-            raise UserError("<code>가격 수량</code> 형식으로 보내 주세요. 예: <code>98500 50%</code>")
+            raise UserError("가격만 보내 주세요. 예: <code>98500</code> · <code>+2%</code>")
         self.sync()
         p, avail, a = self.state(contract, side)
         info = self.gate.contract(contract)
@@ -574,9 +605,9 @@ class Bot:
         elif cmd == "f":
             self.ask_full(a[0], a[1])
         elif cmd == "l":
-            self.awaiting = (a[0], a[1], time.time() + 300)
-            self.send(f"{a[0]} {KO[a[1]]} 지정가 청산: <code>가격 수량</code>을 보내 주세요.\n"
-                      "예: <code>98500 50%</code> · <code>+2% 전체</code>")
+            self.limit_menu(a[0], a[1])
+        elif cmd == "q":
+            self.ask_price(a[0], a[1], Decimal(a[2]))
         elif cmd == "x":
             self.cancel_cmd(rest)
         elif cmd == "cls":
@@ -596,13 +627,13 @@ class Bot:
         elif cmd == "/orders":
             self.show_orders()
         elif cmd == "/set" and len(args) == 1:
-            self.awaiting = (None, None, time.time() + 300)
+            self.awaiting = (None, None, time.time() + 300, None)
             self.send(SET_HELP)
         elif cmd == "/set":
             self.ask_set(args[1:])
         elif not cmd.startswith("/") and self.awaiting and time.time() < self.awaiting[2]:
             if self.awaiting[0]:
-                self.ask_limit(*self.awaiting[:2], text)
+                self.ask_limit(*self.awaiting[:2], text, self.awaiting[3])
             else:
                 self.ask_set(args)
         else:
