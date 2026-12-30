@@ -519,6 +519,8 @@ class BotTest(unittest.TestCase):
         s = self.text("📋 대기 주문")
         self.assertEqual(len(self.tg.sent) - n, 2)
         self.assertIn("지정가 청산 102,000", self.tg.sent[-2]["text"])
+        edit, cancel = self.tg.sent[-2]["reply_markup"]["inline_keyboard"][0]
+        self.assertEqual((edit["text"], cancel["text"]), ("수정", "취소"))
         self.assertIn("지정가 4건", s)
         self.assertIn("<b>BTC 롱 진입</b> 2건\n96,000 · 0.001 BTC\n95,000 · 0.001 BTC", s)
         self.assertIn("<b>BTC 롱 청산</b> 1건\n110,000 · 0.0005 BTC", s)
@@ -738,7 +740,8 @@ class BotTest(unittest.TestCase):
         self.text("+3%")
         self.ok()
         self.assertEqual(D(self.b.led.active_orders()[0]["price"]), 103000)
-        self.press(f"c:{oid}")
+        self.text("📋 대기 주문")
+        self.press(self.tg.sent[-1]["reply_markup"]["inline_keyboard"][0][1]["callback_data"])
         self.ok()
         self.assertEqual(self.b.led.reserved(C, "long"), 0)
 

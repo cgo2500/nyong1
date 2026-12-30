@@ -916,7 +916,8 @@ class Bot:
             self.send(f"{o['contract']} {KO[o['side']]} 지정가 청산 {fmt(Decimal(o['price']))}\n"
                       f"남은 {self.coins(o['contract'], Decimal(o['left_']))} / "
                       f"{self.coins(o['contract'], Decimal(o['qty']))}",
-                      [[("수정·취소", f"o:{o['oid']}") if o["oid"] else ("주문 취소", f"x:{o['text']}")]])
+                      [[("수정", f"o:{o['oid']}"), ("취소", f"c:{o['oid']}")] if o["oid"]
+                       else [("취소", f"x:{o['text']}")]])
         if app:
             self.send(*self.app_list(app))
         for s in stops:
