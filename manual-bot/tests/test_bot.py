@@ -314,6 +314,30 @@ class BotTest(unittest.TestCase):
         self.b.sync()
         self.assertEqual((self.manual().qty, self.manual().avg), (40, 97000))
 
+    def test_total_pnl_is_manual_only(self):
+        self.assertIn("기록이 없습니다", self.text("/pnl"))
+        self.mixed()                                    # 손매매 40장 @ 100000, 수수료 0.2
+        self.g.fill("long", -100, 120000, "t-atropos")  # 봇 수익은 빠져야 함
+        self.g.fill("long", -20, 101000, "app")         # +2.00, 수수료 0.1
+        self.g.fill("short", 10, 99000, "web")          # 수수료 0.1
+        self.g.price = D(98000)                         # 롱 20장 -4.00, 숏 10장 +1.00
+        s = self.text("/pnl")
+        self.assertIn("<b>-$1.40</b>", s)
+        self.assertIn("실현 +$1.60 · 미실현 -$3.00", s)
+        self.assertIn("오늘 +$1.60", s)
+        self.assertIn("BTC -$1.40 (미실현 -$3.00)", s)
+
+    def test_pnl_periods_and_overclose(self):
+        self.g.fill("long", 40, 100000, "app")
+        self.g.fill("long", 60, 100000, "t-x")
+        self.g.fill("long", -80, 101000, "app")         # 손매매 40장 몫만: +4.00, 수수료 0.05
+        for t in self.g.trades:
+            t["create_time"] -= 40 * 86400
+        self.b.led.add_fills(self.g.trades)
+        s = self.press("pnl")
+        self.assertIn("실현 +$3.85 · 미실현 +$0.00", s)
+        self.assertIn("최근 7일 +$0.00", s)
+
     def test_stranger_ignored(self):
         self.assertIsNone(self.text("/pos", uid=8))
 

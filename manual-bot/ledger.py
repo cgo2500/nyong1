@@ -100,6 +100,11 @@ class Ledger:
 
     def positions(self, mult):
         """{(contract, side): Pos}. mult(contract) = 1장당 코인 수."""
+        return self.replay(mult)[0]
+
+    def replay(self, mult):
+        """(포지션, 손익 기록). 손익 기록 = [(시각, contract, 실현손익, 수수료)]"""
+        pnl = []
         ev = [(r["ts"], 0, r["tid"], r) for r in
               self.db.execute("SELECT * FROM fills WHERE cls='manual'")]
         ev += [(r["ts"], 1, i, r) for i, r in
@@ -121,16 +126,24 @@ class Ledger:
                     p.avg = (p.avg * p.qty + price * change) / (p.qty + change)
                     p.qty += change
                     p.fee += part
+                    pnl.append((r["ts"], r["contract"], D0, part))
                 else:
                     if p is None:
                         p = out[key] = Pos(r["contract"], side)
                     n = min(p.qty, -change)
                     p.over += -change - n
                     if n:
-                        p.realized += p.pnl(price, mult(r["contract"]), n)
-                        p.fee += part * n / -change
+                        gain, cost = p.pnl(price, mult(r["contract"]), n), part * n / -change
+                        p.realized += gain
+                        p.fee += cost
+                        pnl.append((r["ts"], r["contract"], gain, cost))
                         p.qty -= n
-        return out
+        return out, pnl
+
+    def since(self):
+        """장부에 있는 첫 손매매 기록의 시각."""
+        return self.db.execute("SELECT MIN(ts) FROM (SELECT ts FROM fills WHERE cls='manual' "
+                               "UNION ALL SELECT ts FROM adjusts)").fetchone()[0]
 
     # --- 이 봇이 낸 주문 ---
     def add_order(self, text, contract, side, qty, price):

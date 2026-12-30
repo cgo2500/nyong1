@@ -5,6 +5,7 @@ import os
 import re
 import secrets
 import time
+from datetime import datetime, timedelta, timezone
 from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal, InvalidOperation
 
 import requests
@@ -15,9 +16,11 @@ from ledger import D0, OWN, Ledger, classify, split_fill
 log = logging.getLogger("manual-bot")
 SYNC_SEC = 5
 CONFIRM_SEC = 60
+KST = timezone(timedelta(hours=9))
 KO = {"long": "롱", "short": "숏"}
 HELP = """<b>손매매 포지션 관리</b>
 /pos – 손매매 포지션 (평단·손익·청산 버튼)
+/pnl – 손매매 전체 합산 손익 (기간별·코인별)
 /orders – 대기 중인 지정가 청산 / 취소
 /set BTC 롱 0.05 96000 – 장부 직접 수정 (코인 수량, 평단)
 /set BTC 롱 0 – 장부에서 지우기 (주문은 안 나감)
@@ -249,6 +252,50 @@ class Bot:
         for p in led:
             self.send(*self.card(p, actual))
 
+    def show_pnl(self):
+        """모든 손매매를 합친 손익. 실현손익은 수수료를 뺀 값."""
+        self.sync()
+        led, hist = self.led.replay(self.mult)
+        held = [p for p in led.values() if p.qty]
+        if not hist and not held:
+            return self.send("손매매 기록이 없습니다.")
+        actual = self.gate.positions() if held else {}
+        coins, open_pnl, short = {}, D0, False
+        for p in held:
+            a = actual.get((p.contract, p.side))
+            mark = Decimal(str(a["mark_price"])) if a else self.gate.mark(p.contract)
+            u = p.pnl(mark, self.mult(p.contract))
+            open_pnl += u
+            coins.setdefault(p.contract, [D0, D0])[1] += u
+            short |= (abs(Decimal(str(a["size"]))) if a else D0) < p.qty
+        for _, c, gain, fee in hist:
+            coins.setdefault(c, [D0, D0])[0] += gain - fee
+        fees = sum((h[3] for h in hist), D0)
+        net = sum((h[2] - h[3] for h in hist), D0)
+        total = net + open_pnl
+
+        day = datetime.now(KST).replace(hour=0, minute=0, second=0, microsecond=0)
+        spans = [("오늘", day), ("최근 7일", day - timedelta(days=6)),
+                 ("이번 달", day.replace(day=1))]
+        lines = [f"<b>📊 손매매 총손익</b> ({datetime.fromtimestamp(self.led.since(), KST):%Y-%m-%d}부터)",
+                 f"{'🟩' if total >= 0 else '🟥'} <b>{money(total)}</b>",
+                 f"실현 {money(net)} · 미실현 {money(open_pnl)}",
+                 f"<i>실현은 수수료 ${fees:,.2f}를 뺀 값, 펀딩비 제외</i>",
+                 "", "<b>기간별 실현</b>"]
+        for name, start in spans:
+            s = sum((h[2] - h[3] for h in hist if h[0] >= start.timestamp()), D0)
+            lines.append(f"{name} {money(s)}")
+        lines += ["", "<b>코인별</b> (실현 + 미실현)"]
+        rows = sorted(coins.items(), key=lambda x: -abs(sum(x[1])))
+        for c, (r, u) in rows[:20]:
+            lines.append(f"{html.escape(c.removesuffix('_USDT'))} {money(r + u)}"
+                         + (f" (미실현 {money(u)})" if u else ""))
+        if len(rows) > 20:
+            lines.append(f"그 밖 {len(rows) - 20}개 {money(sum((sum(v) for _, v in rows[20:]), D0))}")
+        if short:
+            lines.append("\n⚠️ 실제 포지션이 장부보다 적은 코인이 있어 미실현 손익이 틀릴 수 있습니다. /pos")
+        self.send("\n".join(lines), [[("🔄 새로고침", "pnl"), ("포지션", "pos")]])
+
     def card(self, p, actual):
         c, a, m = p.contract, actual.get((p.contract, p.side)), self.mult(p.contract)
         mark = Decimal(str(a["mark_price"])) if a else self.gate.mark(c)
@@ -278,7 +325,7 @@ class Bot:
         return "\n".join(lines), [
             [(f"시장가 {n}%", f"m:{k}:{n}") for n in (25, 50, 75)],
             [("지정가 청산", f"l:{k}"), ("🔴 전체 청산", f"f:{k}")],
-            [("🔄 새로고침", "pos")]]
+            [("🔄 새로고침", "pos"), ("📊 총손익", "pnl")]]
 
     def part(self, p, pct):
         step = self.gate.contract(p.contract)["step"]
@@ -482,6 +529,8 @@ class Bot:
         a = rest.split(":")
         if cmd == "pos":
             self.show_all()
+        elif cmd == "pnl":
+            self.show_pnl()
         elif cmd == "m":
             self.ask_market(a[0], a[1], Decimal(a[2]))
         elif cmd == "f":
@@ -504,6 +553,8 @@ class Bot:
         cmd = args[0].split("@")[0].lower()
         if cmd == "/pos":
             self.show_all()
+        elif cmd == "/pnl":
+            self.show_pnl()
         elif cmd == "/orders":
             self.show_orders()
         elif cmd == "/set":
@@ -545,6 +596,7 @@ class Bot:
             raise SystemExit(f"헤지(양방향) 모드 계좌만 지원합니다. 지금 모드: {mode}")
         self.tg.call("setMyCommands", commands=[
             {"command": "pos", "description": "손매매 포지션"},
+            {"command": "pnl", "description": "손매매 총손익"},
             {"command": "orders", "description": "지정가 청산 목록"},
             {"command": "set", "description": "장부 수정"},
             {"command": "help", "description": "도움말"}])
